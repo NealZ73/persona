@@ -797,6 +797,7 @@ func (c *Component) updateDiscoveredOptIn(ctx context.Context, req putDiscovered
 	c.InvalidateLauncherListCache(invalidateMachine)
 	c.pruneDisallowedHealthRecords(ctx, invalidateMachine)
 	c.host.ProfileChanged(ctx)
+	c.pushCursorHistory(ctx, invalidateMachine) // the computers' Cursor CLI history follows the opt-in
 
 	resp := c.DiscoveredToolsView(ctx, "")
 	resp.OK = true

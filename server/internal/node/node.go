@@ -406,6 +406,10 @@ type Node struct {
 	ompTranscripts *ompTranscriptCache
 	ompFiles       map[string]string // omp session id -> the session file herdr's omp integration reported (ompresume.go)
 
+	// cursor reads Cursor CLI's conversations under ~/.cursor once the manager turns it on (node.configure
+	// cursor_history, cursor_history.go); off by default.
+	cursor cursorState
+
 	// usageRetried: when a conversation's message was last sent again after its transcript's usage was repaired
 	// (assistant_usage.go): once in a while at most. Under mu; nil until the first.
 	usageRetried map[string]time.Time
@@ -1797,6 +1801,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if res, err, handled := n.ompOfflineCalls(ctx, method, p.SessionID, params); handled {
 			return res, err
 		}
+	} else if n.cursorStored(method, p.SessionID) { // a Cursor CLI conversation read from disk (cursor_history.go)
+		return n.cursorOfflineCalls(ctx, method, p.SessionID, params)
 	} else if a, ok := n.agent(p.SessionID); ok && (a.Agent == cursorAgent || a.Agent == agyAgent) {
 		// Herdr drives the pane (workagent.go). Messages go through agent.prompt, and Persona sends Esc through
 		// herdr to interrupt. Agy reads the verified pane conversation when available. Cursor shows a terminal notice.
@@ -1980,6 +1986,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			// in a full configuration or a partial one of its own (nodeproto.OwnerLines). Another partial update omits
 			// it; a full configuration without it is a manager that takes nothing.
 			ManagerFeatures *[]string `json:"manager_features"`
+			// CursorHistory: list this computer's Cursor CLI conversations read-only (cursor_history.go), sent by the
+			// manager while Cursor is switched on for it under Settings › discovered tools. nil leaves it as it is,
+			// except that a full configuration without it (an older manager) turns it off.
+			CursorHistory *bool `json:"cursor_history"`
 		}
 		if err := json.Unmarshal(params, &c); err != nil {
 			return nil, err
@@ -2026,9 +2036,15 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if c.ManagerFeatures != nil || c.MachineID != "" {
 			n.managerOwnerLines.Store(c.ManagerFeatures != nil && slices.Contains(*c.ManagerFeatures, assistantwire.ManagerFeatureOwnerLines))
 		}
+		if c.CursorHistory != nil {
+			n.setCursorHistory(*c.CursorHistory)
+		} else if c.MachineID != "" {
+			n.setCursorHistory(false) // the manager's own call follows a new connection's configuration
+		}
 		if c.ClaudeDirs != nil || ((c.HubFeatures == nil || c.MachineID != "") &&
 			c.Keep == nil && c.AgyIdleCompaction == nil && c.PendingInteractionSessions == nil &&
-			c.BotmuxOwnerUnionID == nil && c.ManagerFeatures == nil && c.CodexDirsBlocked == nil) { // partial updates leave the directories
+			c.BotmuxOwnerUnionID == nil && c.ManagerFeatures == nil && c.CodexDirsBlocked == nil &&
+			c.CursorHistory == nil) { // partial updates leave the directories
 			n.setKnownClaudeDirsWithExplicit(c.ClaudeDirs, c.ClaudeConfigDirs)
 		}
 		if c.ClaudeDirsBlocked != nil {

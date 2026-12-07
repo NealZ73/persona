@@ -600,7 +600,7 @@ end to end in `integrations/dsh/e2e/assistant.mjs`.
 | Antigravity CLI (`antigravity`) | `integrations/antigravity/companion.mjs`: companion process; reads CLI transcripts and runs terminal-less Agent and assistant sessions through `agy acp` | "Antigravity CLI" below |
 | Antigravity Desktop (`antigravity-desktop`) | `integrations/antigravity/desktop.mjs`: embedded `persona-antigravity-runtime` desktop companion, auto-supervised on macOS by `personad` via `server/internal/node/agydesktopbridge.go` while Antigravity Desktop is running and no external desktop companion is connected | "Antigravity Desktop (macOS)" below |
 | Managed Agents (`managed-agents`, configurable) | `integrations/managed-agents/companion.mjs`: standalone companion for Volcengine Ark Managed Agents and compatible endpoints (cloud or self-hosted, the user's own key); reads sessions over the REST API, sends, interrupts, starts, and answers tool confirmations and question / plan tools on the phone; `--listen` makes it a daemon | `docs/integrations/managed-agents.md` |
-| Cursor CLI (`cursor-cli`) | `integrations/cursor-cli/companion.mjs`: opt-in companion for reading existing Cursor CLI conversations in Agents | [Cursor CLI history](#cursor-cli-history) |
+| Cursor CLI (`cursor-cli`) | Built into the node (`server/internal/node/cursor_history.go`) once Cursor is switched on for the computer; `integrations/cursor-cli/companion.mjs` remains the optional companion that adds Herdr Core follow-ups | [Cursor CLI history](#cursor-cli-history) |
 | echo (example) | `integrations/runtime-sdk/examples/echo-runtime.mjs` (with `--listen <port>` it's a daemon) | "Minimal example" in this doc, `docs/integrations/daemons.md` |
 
 ### Separate task follow-up instructions
@@ -632,7 +632,31 @@ Its translated explanation asks the owner to enable the account feature with the
 
 ### Cursor CLI history
 
-With Node.js 22 or later and the Persona node running, start the companion from the checkout on the computer where Cursor CLI runs, under the same OS user:
+The node reads Cursor CLI conversations itself, with no companion to keep running, once Cursor
+is switched on for that computer under **Settings › Discovered tools**
+(`execution.discovered_opt_in`). The manager sends `node.configure {"cursor_history": bool}` on
+every new connection and whenever the opt-in changes. Until it says `true`, the node reads nothing
+under `~/.cursor`, and a full configuration without the field turns the reader off, so an older
+manager leaves the old behavior. The node reads the same files as the companion: chat metadata
+under `chats/<workspace>/<id>/` (`meta.json` with `hasConversation` and an absolute `cwd`, plus
+`store.db`), and the matching transcript under `projects/<slug>/agent-transcripts/`. A transcript
+without CLI metadata is an editor chat and is skipped.
+
+The rows are read-only (`capabilities: {read: true}`, `status: offline`) and use the companion's
+ids (`cursor-cli-<uuid>`). The title is the metadata's `title`, else the first prompt without
+Cursor's `<timestamp>`/`<user_query>` envelope. The live list shows the 80 newest conversations
+of the last 7 days. `sessions.history` lists every conversation in the window as source `cursor`.
+`session.items` (including seq ranges for chat navigation), `session.item` and `session.info`
+read the transcript (at most 16 MiB). `session.watch` reads it every 2 seconds and pushes newly
+committed records; a rewritten transcript gets a new `history`. Anything that would drive the
+conversation is refused as `unsupported`. When the companion runs as well, its rows win: the
+live list skips ids it already has, history skips ids a runtime answered, and calls go to the
+runtime that lists the session. A conversation therefore appears once.
+
+#### Companion
+
+The companion is still useful for [follow-ups in Herdr Core](#follow-ups-in-herdr-core), and on
+nodes or managers that predate the built-in reader. With Node.js 22 or later and the Persona node running, start the companion from the checkout on the computer where Cursor CLI runs, under the same OS user:
 
 ```sh
 node integrations/cursor-cli/companion.mjs
@@ -675,8 +699,8 @@ waits. Core exposes no atomic check of the title and screen, so a changed or unr
 composer refuses the send and the transcript determines delivery after a dispatch. Shell-owned
 and unmanaged terminals remain read-only. A short deadline prevents stale queued input.
 
-Set `PERSONA_CURSOR_HOME` to use a different Cursor data directory or
-`PERSONA_RUNTIME_SOCKET` to use a different local Persona runtime socket.
+Set `PERSONA_CURSOR_HOME` to use a different Cursor data directory (the node's built-in reader
+honors it too) or `PERSONA_RUNTIME_SOCKET` to use a different local Persona runtime socket.
 
 ### Antigravity Desktop (macOS)
 

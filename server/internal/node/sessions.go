@@ -659,6 +659,9 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	}
 	// omp's stopped sessions (ompdisk.go)
 	out = append(out, n.ompOfflineRows(seen)...)
+	// Cursor CLI's conversations, once Cursor is on for this computer (cursor_history.go); a running companion's rows
+	// are seen already.
+	out = append(out, n.cursorOfflineRows(seen)...)
 	for i := from; i < len(out); i++ {
 		n.decorateIn(&out[i], pass)
 		n.markStoppedIn(&out[i], pass) // read-only (stopped.go, #4754)

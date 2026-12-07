@@ -31,8 +31,9 @@ var runtimeHistoryTimeout = 30 * time.Second
 // under a shrink-only domain-rule baseline, so these node-owned sources stay unexported constants here rather than
 // new core constants; the hub relays the strings unchanged.
 const (
-	historySourceTraex = "traex"
-	historySourceOmp   = "omp"
+	historySourceTraex  = "traex"
+	historySourceOmp    = "omp"
+	historySourceCursor = "cursor" // Cursor CLI conversations, once Cursor is on for this computer (cursor_history.go)
 )
 
 type historyParams struct {
@@ -64,7 +65,7 @@ func (n *Node) sessionsHistory(ctx context.Context, raw json.RawMessage) (sessio
 	}
 	switch p.Source {
 	case "", sessionhistory.SourceClaude, sessionhistory.SourceCodex, sessionhistory.SourceRuntime,
-		historySourceTraex, historySourceOmp:
+		historySourceTraex, historySourceOmp, historySourceCursor:
 	default:
 		return sessionhistory.Answer{}, errors.Join(sessionhistory.ErrInvalid, errors.New("unknown source "+p.Source))
 	}
@@ -145,6 +146,16 @@ func (n *Node) sessionsHistory(ctx context.Context, raw json.RawMessage) (sessio
 		ompState.Honored = true
 		ompState.Complete = true
 		ans.Sources = append(ans.Sources, ompState)
+	}
+	if wants(historySourceCursor) && n.cursor.on.Load() {
+		var cursorPart sessionhistory.Part[sessionhistory.Row]
+		cursorPart.Items = sessionhistory.After(n.cursorHistory(q, ownedOnly, runtimeHistoryIDs), after)
+		parts = append(parts, cursorPart)
+		var cursorState sessionhistory.SourceState
+		cursorState.Source = historySourceCursor
+		cursorState.Honored = true
+		cursorState.Complete = true
+		ans.Sources = append(ans.Sources, cursorState)
 	}
 	for _, s := range ans.Sources {
 		ans.Complete = ans.Complete && s.Honored && s.Complete

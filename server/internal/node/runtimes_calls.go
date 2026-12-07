@@ -63,6 +63,10 @@ func (n *Node) runtimeFor(ctx context.Context, method, id string) (*runtimeConn,
 		if n.ompStopped(method, id) {
 			return nil, nil
 		}
+		// A Cursor CLI conversation the companion listed before it stopped: the node reads it from disk.
+		if n.cursorStored(method, id) {
+			return nil, nil
+		}
 		if awayReads[method] && n.runtimeTranscript(id) != "" {
 			return nil, nil // the node reads the transcript (n.file), as it does while the runtime lists the session
 		}
@@ -230,6 +234,9 @@ func (n *Node) hasOwnSession(id string) bool {
 		return true
 	}
 	if n.transcriptPath(id) != "" {
+		return true
+	}
+	if _, ok := n.cursorChat(id); ok {
 		return true
 	}
 	for _, p := range []string{n.codexPath(id), n.traexPath(id)} {
