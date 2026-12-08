@@ -1042,6 +1042,27 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 			prevBound := n.panes[a.PaneID]
 			n.panes[a.PaneID] = id
 			movedOld, movedPrev, movedID, movedPane := was[a.PaneID], prevBound, id, a.PaneID
+			// After a node restart the pane may be linked on its first listing, so it never passes through the
+			// placeholder branch above: a start record still under the pane's own placeholder (cursor-<pane>) is the
+			// same pane's, and moves to the conversation so a Persona start stays Persona's.
+			if prevBound != "" && prevBound == otherSession(a) {
+				_, linked := n.state.get(id)
+				if st, ok := n.state.get(prevBound); ok && !linked && st.Pane == a.PaneID {
+					n.idAlias[prevBound] = paneAlias{id: id, pane: a.PaneID}
+					movedSt := st
+					moved = append(moved, func() {
+						n.state.put(movedID, movedSt)
+						n.state.update(movedPrev, func(v *sessionState) bool {
+							if v.Pane != movedPane {
+								return false
+							}
+							v.Pane = ""
+							return true
+						})
+					})
+					continue
+				}
+			}
 			moved = append(moved, func() {
 				n.state.updateOrCreate(movedID, sessionState{}, func(v *sessionState) bool {
 					if v.Pane == movedPane {

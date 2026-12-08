@@ -553,3 +553,45 @@ func TestCursorPaneFallbackAliasRoutesRPCs(t *testing.T) {
 		t.Fatalf("agent.prompt calls = %v", prompts)
 	}
 }
+
+// A pane Persona started before a node restart (its start record still under the pane's placeholder id) keeps
+// being Persona's once the fresh node links it to cursor-cli-<uuid>: the record moves with the pane instead of
+// being replaced by a pane-only one, as the first link before a restart does (the upgrade from cursor-<pane> rows).
+func TestCursorPanePersonaStartSurvivesRestartLink(t *testing.T) {
+	n1, home := testNode(t)
+	t.Setenv("PERSONA_CURSOR_HOME", "")
+	writeCursorPaneChat(t, filepath.Join(home, ".cursor"), cursorPaneCwd, cursorPaneConv, "Started", time.Now().Add(-time.Minute),
+		cursorLine("user", "<user_query>\nhi\n</user_query>"), cursorLine("assistant", "ok"), cursorTurnEnded)
+	fallback, a := cursorPaneAgent(proto.StatusIdle, "Started")
+	saved := map[string]sessionState{}
+	n1.state.persist = func(id string, v sessionState) { saved[id] = v }
+	n1.state.put(fallback, sessionState{Launcher: "cursor", Pane: cursorPane, Cwd: cursorPaneCwd})
+	if !n1.startedByPersona(&proto.Session{SessionID: fallback}) {
+		t.Fatalf("setup: %q should be Persona's", fallback)
+	}
+
+	n2, _ := testNode(t)
+	n2.home = home
+	n2.state.merge(saved)
+	n2.state.persist = func(id string, v sessionState) { saved[id] = v }
+	n2.panes = map[string]string{}
+	for pane, id := range n2.state.panes() {
+		n2.panes[pane] = id
+	}
+	n2.setCursorHistory(true)
+	// The fresh node links the pane on its first listing (as the open-file probe does live), so it was never listed
+	// under the placeholder in this process.
+	cursorHook(t, n2, cursorPane, "sessionStart", cursorPaneConv, nil)
+	n2.setAgents([]host.Agent{a})
+
+	want := cursorIDPrefix + cursorPaneConv
+	if _, ok := n2.agent(want); !ok {
+		t.Fatalf("pane not listed as %q after restart", want)
+	}
+	if st := saved[want]; st.Launcher != "cursor" || st.Pane != cursorPane {
+		t.Fatalf("start record did not move to %q: %+v", want, st)
+	}
+	if !n2.startedByPersona(&proto.Session{SessionID: want}) {
+		t.Fatalf("Persona-started pane %q lost StartedByPersona across a node restart", want)
+	}
+}
