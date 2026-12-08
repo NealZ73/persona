@@ -301,7 +301,7 @@ export type EffortRule = "any" | "listed" | "none";
 
 export function effortRule(agent: string, l?: Pick<Launcher, "permission_modes">): EffortRule {
   if (agent === "claude" || agent === "agy") return "any";
-  return agent === "codex" || agent === "traex" || listedModes(l) ? "listed" : "none";
+  return agent === "codex" || agent === "traex" || agent === "cursor" || listedModes(l) ? "listed" : "none";
 }
 
 /** Claude Code and Antigravity start with a thinking effort, and Codex or a launcher that lists its modes starts with
@@ -378,7 +378,7 @@ export function effortChoices(list: LauncherModels | null | undefined, model: st
   const m = (id ? listedModel(list.models, id) : undefined) ?? (id ? undefined : defaultModel(list.models));
   // a typed ID (listed as typed before, or not at all): what it takes is not known
   const raw = m && !m.custom ? (m.efforts ?? []) : unknown;
-  return list.agent === "codex" || list.agent === "traex" ? raw.filter((e) => CODEX_LEVELS.has(e)) : raw;
+  return list.agent === "codex" || list.agent === "traex" || list.agent === "cursor" ? raw.filter((e) => CODEX_LEVELS.has(e)) : raw;
 }
 
 /** The effort kept when the choices change: one they no longer offer goes back to "Launcher default". */

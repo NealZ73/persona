@@ -236,6 +236,47 @@ func (n *Node) agyPaneStartModel(ctx context.Context, launcher, model, effort st
 	return appendAgyModelWindow(target, window), nil
 }
 
+// cursorPaneStartModel resolves a folded Cursor model row and optional effort into the concrete `--model` ID
+// `cursor-agent` accepts, while passing direct concrete IDs through unchanged.
+func (n *Node) cursorPaneStartModel(ctx context.Context, launcher, model, effort string) (string, error) {
+	if model == "" {
+		return "", nil
+	}
+	name := cmp.Or(launcher, cursorAgent)
+	key := n.home + "\x00" + name + "\x00" + cursorAgent + "\x00" + n.catalogFingerprint(name)
+	launcherModelsCache.Lock()
+	cached, ok := launcherModelsCache.got[key]
+	launcherModelsCache.Unlock()
+	if !ok {
+		c, err := n.launcherModels(ctx, name, cursorAgent, false)
+		if err != nil {
+			if effort == "" {
+				return model, nil
+			}
+			return "", fmt.Errorf("verify Cursor model %q at effort %q: %w", model, effort, err)
+		}
+		cached = c
+	}
+	for _, m := range cached.Models {
+		if m.ID != model || len(m.EffortModels) == 0 {
+			continue
+		}
+		want := cmp.Or(effort, m.DefaultEffort)
+		if concrete := m.EffortModels[want]; concrete != "" {
+			return concrete, nil
+		}
+		if effort != "" {
+			return "", fmt.Errorf("Cursor model %q does not offer effort %q", model, effort)
+		}
+		for _, level := range []string{"high", "medium", "xhigh", "max", "low", "minimal", "none"} {
+			if concrete := m.EffortModels[level]; concrete != "" {
+				return concrete, nil
+			}
+		}
+	}
+	return model, nil
+}
+
 // agyStartMode is the permission mode an agy start runs in: the one it names, else Allow all, as Persona starts Claude
 // Code. plan never gets here: a read-only start on a work agent is refused (control.go).
 func agyStartMode(mode string) string { return cmp.Or(mode, proto.ModeBypass) }
@@ -342,6 +383,13 @@ func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launche
 	} else {
 		if !orch.Empty() {
 			return nil, fmt.Errorf("orchestrator settings are only supported for Antigravity starts")
+		}
+		if kind == cursorAgent {
+			var err error
+			model, err = n.cursorPaneStartModel(ctx, launcher, model, effort)
+			if err != nil {
+				return nil, err
+			}
 		}
 		effort, mode = "", ""
 	}
