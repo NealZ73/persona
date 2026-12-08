@@ -105,7 +105,7 @@ func workAgent(kind string) (herdrName, program string, ok bool) {
 	case piAgent:
 		return piAgent, "pi", true
 	case cursorAgent:
-		return cursorAgent, "cursor-agent", true
+		return cursorAgent, cursorProgram, true
 	case agyAgent:
 		return agyAgent, "agy", true
 	}
@@ -152,6 +152,9 @@ func workAgentCommandWithSettings(launcher, program, model, effort, mode, settin
 	}
 	if program == agyAgent {
 		cmd += agyModeFlags(mode)
+	}
+	if program == cursorProgram {
+		cmd += " --trust" + cursorModeFlags(mode)
 	}
 	if program == "pi" {
 		cmd += " --approve"
@@ -277,6 +280,28 @@ func (n *Node) cursorPaneStartModel(ctx context.Context, launcher, model, effort
 	return model, nil
 }
 
+// cursorProgram is the Cursor CLI's program, as a start types it.
+const cursorProgram = "cursor-agent"
+
+// cursorStartMode is the permission mode a Cursor start runs in: the one it names, else Allow all, as Persona starts
+// Claude Code and agy.
+func cursorStartMode(mode string) string { return cmp.Or(mode, proto.ModeBypass) }
+
+// cursorModeFlags are cursor-agent's own flags for a permission mode (cursor-agent --help): Allow all is --force (Run
+// Everything), read-only is --mode plan (it writes nothing in the workspace and ends at its own "Ready to build?"
+// question, as Claude Code's plan mode does). Any other mode keeps Cursor's own approvals and allowlist, whose
+// questions reach the phone as cards (cursorask.go). Every start also gets --trust (workAgentCommandWithSettings):
+// nobody at the pane answers the workspace trust question, as pi's --approve.
+func cursorModeFlags(mode string) string {
+	switch mode {
+	case proto.ModeBypass:
+		return " --force"
+	case proto.ModePlan:
+		return " --mode plan"
+	}
+	return ""
+}
+
 // agyStartMode is the permission mode an agy start runs in: the one it names, else Allow all, as Persona starts Claude
 // Code. plan never gets here: a read-only start on a work agent is refused (control.go).
 func agyStartMode(mode string) string { return cmp.Or(mode, proto.ModeBypass) }
@@ -390,8 +415,12 @@ func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launche
 			if err != nil {
 				return nil, err
 			}
+			mode = cursorStartMode(mode)
+			n.ensureCursorHooksForLaunch() // cursorhooks.go: the pane reports its conversation from the first event
+		} else {
+			mode = ""
 		}
-		effort, mode = "", ""
+		effort = ""
 	}
 	created, err := n.newTab(ctx, launch, cwd, ws, tabName, "")
 	if err != nil {
