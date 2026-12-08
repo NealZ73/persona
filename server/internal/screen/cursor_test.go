@@ -23,22 +23,25 @@ func TestReadCursorApprovalShell(t *testing.T) {
 		if a == nil {
 			t.Fatalf("%s: no approval read", name)
 		}
-		if a.Kind != "shell" || a.Question != "Run this command?" || a.Command != "git status" ||
-			a.Detail != "Not in allowlist: git status" || len(a.Options) != 4 {
+		if a.Kind() != "shell" || a.Question() != "Run this command?" || a.Command() != "git status" ||
+			a.Detail() != "Not in allowlist: git status" || len(a.options) != 4 {
 			t.Fatalf("%s: %+v", name, a)
 		}
-		want := []CursorOption{
+		want := []cursorOption{
 			{"Run (once)", "y", CursorAllow},
 			{"Add Shell(git status) to allowlist?", "tab", CursorAlways},
 			{"Run Everything", "shift+tab", CursorAll},
 			{"Skip & tell the agent what to do instead", "n", CursorDecline},
 		}
 		for i, o := range want {
-			if a.Options[i] != o {
-				t.Errorf("%s: option %d = %+v, want %+v", name, i, a.Options[i], o)
+			if a.options[i] != o {
+				t.Errorf("%s: option %d = %+v, want %+v", name, i, a.options[i], o)
 			}
 		}
-		if a.Rev == "" {
+		if key, _, ok := a.Option(CursorAlways); !ok || key != "tab" {
+			t.Errorf("%s: always option = %q %v", name, key, ok)
+		}
+		if a.Rev() == "" {
 			t.Fatalf("%s: no rev", name)
 		}
 	}
@@ -47,11 +50,11 @@ func TestReadCursorApprovalShell(t *testing.T) {
 	a := ReadCursorApproval(text)
 	moved := strings.Replace(strings.Replace(text, "  → Run (once) (y)", "    Run (once) (y)", 1),
 		"    Run Everything (shift+tab)", "  → Run Everything (shift+tab)", 1)
-	if b := ReadCursorApproval(moved); b == nil || b.Rev != a.Rev {
+	if b := ReadCursorApproval(moved); b == nil || b.Rev() != a.Rev() {
 		t.Fatalf("arrow moved: %+v", b)
 	}
 	other := strings.ReplaceAll(text, "git status", "git log")
-	if b := ReadCursorApproval(other); b == nil || b.Rev == a.Rev || b.Command != "git log" {
+	if b := ReadCursorApproval(other); b == nil || b.Rev() == a.Rev() || b.Command() != "git log" {
 		t.Fatalf("other command: %+v", b)
 	}
 }

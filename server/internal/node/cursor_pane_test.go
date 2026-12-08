@@ -64,11 +64,10 @@ func cursorHook(t *testing.T, n *Node, pane, event, conv string, extra map[strin
 		in[k] = v
 	}
 	b, _ := json.Marshal(in)
-	rep, ok := nodeclient.ParseCursorReport(event, b)
+	body, ok := nodeclient.CursorReportJSON(event, b)
 	if !ok {
 		t.Fatalf("not a report: %s", b)
 	}
-	body, _ := json.Marshal(rep)
 	if res := n.cursorHookKind(sockRequest{Kind: nodeclient.CursorHookKind, Input: body, Pane: pane}); res["ok"] != true {
 		t.Fatalf("report refused: %v", res)
 	}

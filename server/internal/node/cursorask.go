@@ -107,12 +107,12 @@ func (n *Node) cursorApprovalCards(ctx context.Context) []proto.Interaction {
 // would add.
 func (n *Node) cursorApprovalCard(ctx context.Context, session string, a host.Agent, d *screen.CursorApproval, now time.Time) proto.Interaction {
 	lang := i18n.From(ctx)
-	command := d.Command
-	if hooked := n.cursorPaneCommand(a.PaneID, now); hooked != "" && cursorSameCommand(hooked, d.Command) {
+	command := d.Command()
+	if hooked := n.cursorPaneCommand(a.PaneID, now); hooked != "" && cursorSameCommand(hooked, d.Command()) {
 		command = hooked
 	}
 	tool := "Cursor"
-	switch d.Kind {
+	switch d.Kind() {
 	case "shell":
 		tool = "Bash"
 	case "write":
@@ -122,16 +122,16 @@ func (n *Node) cursorApprovalCard(ctx context.Context, session string, a host.Ag
 	}
 	summary := command
 	if summary == "" {
-		summary = d.Question
+		summary = d.Question()
 	}
-	input, _ := json.Marshal(map[string]string{"title": d.Question, "command": command, "detail": d.Detail})
-	id := cursorApprovalID(session, d.Rev)
+	input, _ := json.Marshal(map[string]string{"title": d.Question(), "command": command, "detail": d.Detail()})
+	id := cursorApprovalID(session, d.Rev())
 	ix := proto.Interaction{
 		ID: id, SessionID: session, SessionTitle: a.Title, Cwd: a.Cwd, Kind: proto.IxPermission,
 		CreatedAt: n.cursorAsk.createdAt(id, now).UTC(), ExpiresAt: now.Add(24 * time.Hour).UTC(),
-		ToolName: tool, ToolInput: input, Summary: summary, Reason: d.Detail, Agent: cursorAgent,
+		ToolName: tool, ToolInput: input, Summary: summary, Reason: d.Detail(), Agent: cursorAgent,
 	}
-	if d.Option(screen.CursorAlways) != nil {
+	if _, _, ok := d.Option(screen.CursorAlways); ok {
 		ix.AlwaysLabel = i18n.T(lang, "node-cursor.approval_always")
 	}
 	return ix
@@ -169,39 +169,39 @@ func (n *Node) cursorAnswer(ctx context.Context, session, id string, createdAt t
 	if err != nil {
 		return err
 	}
-	if d == nil || cursorApprovalID(session, d.Rev) != id {
+	if d == nil || cursorApprovalID(session, d.Rev()) != id {
 		return changed()
 	}
-	var opt *screen.CursorOption
+	role := screen.CursorDecline
 	switch {
 	case *r.Allow && r.Always:
-		if opt = d.Option(screen.CursorAlways); opt == nil {
-			opt = d.Option(screen.CursorAllow)
+		role = screen.CursorAlways
+		if _, _, ok := d.Option(role); !ok {
+			role = screen.CursorAllow
 		}
 	case *r.Allow:
-		opt = d.Option(screen.CursorAllow)
-	default:
-		opt = d.Option(screen.CursorDecline)
+		role = screen.CursorAllow
 	}
-	if opt == nil {
+	key, label, ok := d.Option(role)
+	if !ok {
 		return refusal("answer_invalid", i18n.T(lang, "node-cursor.approval_no_option"), nil)
 	}
-	if err := n.sendKeys(ctx, a.PaneID, opt.Key); err != nil {
+	if err := n.sendKeys(ctx, a.PaneID, key); err != nil {
 		return err
 	}
 	gone := false
 	for deadline := time.Now().Add(cursorApprovalWait); time.Now().Before(deadline); {
 		time.Sleep(codexStep)
-		if now, err := n.cursorApprovalOn(ctx, a.PaneID); err == nil && (now == nil || now.Rev != d.Rev) {
+		if now, err := n.cursorApprovalOn(ctx, a.PaneID); err == nil && (now == nil || now.Rev() != d.Rev()) {
 			gone = true
 			break
 		}
 	}
 	if !gone {
-		return uncertain(refusal("answer_not_taken", i18n.T(lang, "node-cursor.approval_still_open", i18n.Args{"option": opt.Label}), nil))
+		return uncertain(refusal("answer_not_taken", i18n.T(lang, "node-cursor.approval_still_open", i18n.Args{"option": label}), nil))
 	}
 	n.cx.hold(session, id)
-	if opt.Role == screen.CursorDecline && strings.TrimSpace(r.Message) != "" {
+	if role == screen.CursorDecline && strings.TrimSpace(r.Message) != "" {
 		time.Sleep(codexStep)
 		if err := n.hostPrompt(ctx, a.PaneID, strings.TrimSpace(r.Message)); err != nil {
 			return err

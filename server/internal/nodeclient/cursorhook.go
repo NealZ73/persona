@@ -23,8 +23,9 @@ const CursorHookKind = "cursor.hook"
 var CursorEvents = []string{"sessionStart", "beforeSubmitPrompt", "beforeShellExecution", "beforeMCPExecution",
 	"postToolUse", "stop", "sessionEnd"}
 
-// CursorReport is what one Cursor hook tells the node about the pane it runs in.
-type CursorReport struct {
+// cursorReport is what one Cursor hook tells the node about the pane it runs in (its wire shape, read by
+// node/cursor_pane.go).
+type cursorReport struct {
 	Event          string `json:"event"`
 	Conversation   string `json:"conversation"`
 	TranscriptPath string `json:"transcript_path,omitempty"`
@@ -45,9 +46,19 @@ const cursorCommandMax = 4 << 10
 // cursorHookWait bounds the whole hook: Cursor waits for it before the event goes on.
 const cursorHookWait = 2 * time.Second
 
-// ParseCursorReport reads Cursor's hook input for event. False when the event is not one Persona listens to or the
-// input names no conversation id in UUID form (a session_id that disagrees with it is not Cursor's input either).
-func ParseCursorReport(event string, input []byte) (CursorReport, bool) {
+// CursorReportJSON is the report the hook sends the node for Cursor's hook input of event. False when the event is not
+// one Persona listens to or the input names no conversation id in UUID form (a session_id that disagrees with it is
+// not Cursor's input either).
+func CursorReportJSON(event string, input []byte) (json.RawMessage, bool) {
+	rep, ok := parseCursorReport(event, input)
+	if !ok {
+		return nil, false
+	}
+	body, err := json.Marshal(rep)
+	return body, err == nil
+}
+
+func parseCursorReport(event string, input []byte) (cursorReport, bool) {
 	known := false
 	for _, e := range CursorEvents {
 		known = known || e == event
@@ -66,9 +77,9 @@ func ParseCursorReport(event string, input []byte) (CursorReport, bool) {
 	}
 	if !known || json.Unmarshal(input, &in) != nil || !agyUUID.MatchString(in.Conversation) ||
 		in.Session != "" && !strings.EqualFold(in.Session, in.Conversation) || in.Event != "" && in.Event != event {
-		return CursorReport{}, false
+		return cursorReport{}, false
 	}
-	rep := CursorReport{Event: event, Conversation: strings.ToLower(in.Conversation), TranscriptPath: in.Transcript,
+	rep := cursorReport{Event: event, Conversation: strings.ToLower(in.Conversation), TranscriptPath: in.Transcript,
 		Cwd: in.Cwd, ToolUseID: clipUTF8(in.ToolUseID, 128)}
 	switch event {
 	case "beforeShellExecution":
@@ -121,12 +132,8 @@ func RunCursorHook(ctx context.Context, args []string, stdin io.Reader, stdout i
 	case <-ctx.Done():
 		return
 	}
-	rep, ok := ParseCursorReport(args[0], input)
+	body, ok := CursorReportJSON(args[0], input)
 	if !ok {
-		return
-	}
-	body, err := json.Marshal(rep)
-	if err != nil {
 		return
 	}
 	_, _ = Dial(ctx, Request{Kind: CursorHookKind, Input: body, Pane: pane})

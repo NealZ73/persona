@@ -21,17 +21,17 @@ func TestParseCursorReport(t *testing.T) {
 	in := `{"conversation_id":"` + strings.ToUpper(cursorTestConv) + `","session_id":"` + cursorTestConv +
 		`","hook_event_name":"beforeShellExecution","command":"git status","cwd":"/work","tool_use_id":"t1",` +
 		`"transcript_path":"/home/me/.cursor/projects/work/agent-transcripts/x/x.jsonl"}`
-	r, ok := ParseCursorReport("beforeShellExecution", []byte(in))
+	r, ok := parseCursorReport("beforeShellExecution", []byte(in))
 	if !ok || r.Conversation != cursorTestConv || r.Command != "git status" || r.Cwd != "/work" || r.ToolUseID != "t1" ||
 		!strings.HasSuffix(r.TranscriptPath, "x.jsonl") {
 		t.Fatalf("report = %+v %v", r, ok)
 	}
-	stop, ok := ParseCursorReport("stop", []byte(`{"conversation_id":"`+cursorTestConv+`","status":"completed","transcript_path":null}`))
+	stop, ok := parseCursorReport("stop", []byte(`{"conversation_id":"`+cursorTestConv+`","status":"completed","transcript_path":null}`))
 	if !ok || stop.Status != "completed" || stop.TranscriptPath != "" {
 		t.Fatalf("stop = %+v %v", stop, ok)
 	}
 	long := strings.Repeat("é", cursorCommandMax)
-	clipped, _ := ParseCursorReport("beforeShellExecution", []byte(`{"conversation_id":"`+cursorTestConv+`","command":"`+long+`"}`))
+	clipped, _ := parseCursorReport("beforeShellExecution", []byte(`{"conversation_id":"`+cursorTestConv+`","command":"`+long+`"}`))
 	if len(clipped.Command) > cursorCommandMax || !json.Valid([]byte(`"`+clipped.Command+`"`)) {
 		t.Fatalf("command not clipped on a character: %d bytes", len(clipped.Command))
 	}
@@ -44,7 +44,7 @@ func TestParseCursorReport(t *testing.T) {
 		"event mismatch":    {"stop", `{"conversation_id":"` + cursorTestConv + `","hook_event_name":"sessionEnd"}`},
 		"claude hook input": {"stop", `{"session_id":"` + cursorTestConv + `","hook_event_name":"Stop"}`},
 	} {
-		if _, ok := ParseCursorReport(c.ev, []byte(c.in)); ok {
+		if _, ok := parseCursorReport(c.ev, []byte(c.in)); ok {
 			t.Errorf("%s: accepted", name)
 		}
 	}
@@ -135,7 +135,7 @@ func TestCursorHookReportsThePane(t *testing.T) {
 	}
 	select {
 	case req := <-got:
-		var rep CursorReport
+		var rep cursorReport
 		if req.Kind != CursorHookKind || req.Pane != "w6:p1" || json.Unmarshal(req.Input, &rep) != nil ||
 			rep.Conversation != cursorTestConv || rep.Event != "beforeSubmitPrompt" {
 			t.Fatalf("request = %+v (%s)", req, req.Input)

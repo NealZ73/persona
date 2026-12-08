@@ -118,7 +118,12 @@ func (n *Node) noteCursorLaunch(pane, cwd string, at time.Time) {
 // cursorHookKind handles a cursor.hook request: what the pane's Cursor said. A report without a pane or a valid
 // conversation, or with a transcript outside Cursor's data directory, is dropped.
 func (n *Node) cursorHookKind(req sockRequest) map[string]any {
-	var rep nodeclient.CursorReport
+	var rep struct { // nodeclient.CursorReportJSON
+		Event          string `json:"event"`
+		Conversation   string `json:"conversation"`
+		TranscriptPath string `json:"transcript_path"`
+		Command        string `json:"command"`
+	}
 	if len(req.Input) > cursorReportBytes || json.Unmarshal(req.Input, &rep) != nil || req.Pane == "" ||
 		!cursorUUID.MatchString(rep.Conversation) || !slices.Contains(nodeclient.CursorEvents, rep.Event) {
 		return map[string]any{"ok": false}
