@@ -118,6 +118,9 @@ type cursorState struct {
 
 	wmu     sync.Mutex
 	watches map[string]*cursorWatchHandle
+
+	hooksMu   sync.Mutex
+	hooksWait sync.WaitGroup
 }
 
 // cursorWatchHandle is one watch's stop; a newer watch of the same session replaces it.
@@ -150,6 +153,8 @@ func (n *Node) setCursorHistory(on bool) {
 			}
 		}
 		c.wmu.Unlock()
+	} else {
+		n.ensureCursorHooksAsync()
 	}
 	n.notifySessionsSoon()
 }

@@ -746,7 +746,6 @@ func (n *Node) prepareAgentFiles() {
 	}
 	n.ensureAgyHooks()      // agyhooks.go
 	n.ensureAgyDesktopMCP() // agy_desktop_mcp.go
-	n.ensureCursorHooks()   // cursorhooks.go
 }
 
 // Serve runs the manager protocol for one session using injected local services.

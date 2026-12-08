@@ -234,19 +234,56 @@ func (n *Node) cursorHooksOptedOut() bool {
 	return err == nil
 }
 
-// ensureCursorHooks puts Persona's entries into Cursor's hooks file when Cursor is here and the person has not
-// removed them, so a Cursor the person starts in a pane themselves is linked too.
+// hasCursorLauncher reports whether the hub configured a Cursor managed launcher for this computer.
+func (n *Node) hasCursorLauncher() bool {
+	n.managed.mu.Lock()
+	defer n.managed.mu.Unlock()
+	for _, l := range n.managed.byID {
+		if l.AgentType() == cursorAgent {
+			return true
+		}
+	}
+	return false
+}
+
+// cursorEnabled reports whether Cursor is enabled for this computer: Cursor CLI history is switched on
+// (Settings › Discovered tools) or a Cursor launcher is configured for this node.
+func (n *Node) cursorEnabled() bool {
+	return n.cursor.on.Load() || n.hasCursorLauncher()
+}
+
+// ensureCursorHooks puts Persona's entries into Cursor's hooks file when Cursor is enabled for this computer
+// (history is on or a Cursor launcher is configured), Cursor is installed, and the person has not removed them,
+// so a Cursor the person starts in a pane themselves is linked too.
 func (n *Node) ensureCursorHooks() {
-	if !n.cursorInstalled() {
+	if !n.cursorEnabled() || !n.cursorInstalled() {
 		return
 	}
 	n.ensureCursorHooksForLaunch()
+}
+
+// ensureCursorHooksAsync runs ensureCursorHooks in the background so node startup and RPC handlers
+// (node.configure, launchers.catalog, launchers.managed) never block on cursorHookBin's version probe or disk IO.
+func (n *Node) ensureCursorHooksAsync() {
+	if n.sessionScope != nil || n.dir == "" || n.bin == "" || !n.cursorEnabled() || !n.cursorInstalled() || n.cursorHooksOptedOut() {
+		return
+	}
+	n.cursor.hooksWait.Add(1)
+	go func() {
+		defer n.cursor.hooksWait.Done()
+		n.ensureCursorHooks()
+	}()
 }
 
 // ensureCursorHooksForLaunch ensures Persona's entries are in Cursor's hooks file right before Persona starts a
 // Cursor Agent. The opt-out file and scoped or unconfigured nodes are respected.
 func (n *Node) ensureCursorHooksForLaunch() {
 	if n.sessionScope != nil || n.dir == "" || n.bin == "" || n.cursorHooksOptedOut() {
+		return
+	}
+	n.cursor.hooksMu.Lock()
+	defer n.cursor.hooksMu.Unlock()
+	if n.cursorHooksOptedOut() {
 		return
 	}
 	path := n.cursorHooksFile()
