@@ -161,8 +161,7 @@ func TestCursorPaneIgnoresReportsFromBeforeTheLaunch(t *testing.T) {
 	t.Setenv("PERSONA_CURSOR_HOME", "")
 	writeCursorPaneChat(t, filepath.Join(home, ".cursor"), cursorPaneCwd, cursorPaneConv, "Old", time.Now(), cursorLine("user", "x"))
 	cursorHook(t, n, cursorPane, "sessionStart", cursorPaneConv, nil)
-	time.Sleep(2 * time.Millisecond)
-	n.noteCursorLaunch(cursorPane, cursorPaneCwd, time.Now())
+	n.noteCursorLaunch(cursorPane, cursorPaneCwd, time.Now().Add(time.Second))
 	id, a := cursorPaneAgent(proto.StatusIdle, "Something else")
 	if native, _, ok := n.cursorPaneLink(id, a); ok {
 		t.Fatalf("linked to the earlier Cursor's conversation %q", native)
@@ -237,7 +236,6 @@ func TestCursorPaneStatusFollowsTheTurn(t *testing.T) {
 		t.Fatalf("an approval within the turn: %s", got)
 	}
 	// The transcript ends the turn (an aborted turn has no stop): idle.
-	time.Sleep(10 * time.Millisecond)
 	f, _ := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
 	_, _ = f.WriteString(cursorTurnEnded + "\n")
 	_ = f.Close()
