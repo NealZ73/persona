@@ -683,3 +683,198 @@ func TestCursorHistoryOffKeepsLinkedPaneWatch(t *testing.T) {
 		}
 	}
 }
+
+func TestCursorWorkAgentResume(t *testing.T) {
+	base := "cursor-agent --model gpt-5.3-codex --trust --force"
+	if got := workAgentResume(cursorAgent, base, ""); got != base {
+		t.Fatalf("empty id: got %q, want %q", got, base)
+	}
+	if got := workAgentResume(cursorAgent, base, "cursor-w5-p1"); got != base {
+		t.Fatalf("placeholder id: got %q, want %q", got, base)
+	}
+	if got := workAgentResume(cursorAgent, base, cursorIDPrefix+cursorPaneConv); got != base+" --resume "+cursorPaneConv {
+		t.Fatalf("canonical id: got %q, want %q", got, base+" --resume "+cursorPaneConv)
+	}
+	if got := workAgentResume(cursorAgent, base, strings.ToUpper(cursorPaneConv)); got != base+" --resume "+cursorPaneConv {
+		t.Fatalf("raw uppercase uuid: got %q, want %q", got, base+" --resume "+cursorPaneConv)
+	}
+}
+
+type cursorResumeReport struct {
+	PaneID         string   `json:"pane_id"`
+	Source         string   `json:"source"`
+	Agent          string   `json:"agent"`
+	AgentSessionID string   `json:"agent_session_id"`
+	ResumeArgv     []string `json:"resume_argv"`
+}
+
+func parseCursorResumeReport(t *testing.T, raw string) cursorResumeReport {
+	t.Helper()
+	var rep cursorResumeReport
+	body := strings.TrimPrefix(raw, "pane.report_agent_session ")
+	if err := json.Unmarshal([]byte(body), &rep); err != nil {
+		t.Fatalf("unmarshal report %q: %v", raw, err)
+	}
+	return rep
+}
+
+// A Persona-started Cursor pane initially reports a placeholder resume command without --resume. Once the pane links
+// to a native conversation (cursor-cli-<uuid>), the node updates n.launches and re-reports pane.report_agent_session
+// with --resume <uuid> (keeping launcher, model, --trust and mode). Moving to another conversation (/new) updates it
+// again to the new UUID.
+func TestCursorHoldResumeUpdatesOnLinkAndSwitch(t *testing.T) {
+	n, f, home := herdrNode(t)
+	t.Setenv("PERSONA_CURSOR_HOME", "")
+	root := filepath.Join(home, ".cursor")
+	cwd := filepath.Join(home, "proj")
+	if err := os.MkdirAll(cwd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeCursorPaneChat(t, root, cwd, cursorPaneConv, "Initial Chat", time.Now(),
+		cursorLine("user", "<user_query>\nhello\n</user_query>"), cursorTurnEnded)
+	writeCursorPaneChat(t, root, cwd, cursorPaneOther, "Switched Chat", time.Now(),
+		cursorLine("user", "<user_query>\nnext\n</user_query>"), cursorTurnEnded)
+
+	const pane = "w1:p11"
+	fallback := otherSession(host.Agent{Agent: cursorAgent, PaneID: pane})
+	n.state.put(fallback, sessionState{
+		Pane:      pane,
+		Launcher:  cursorAgent,
+		Cwd:       cwd,
+		Model:     "gpt-5.3-codex",
+		AppMode:   proto.ModeBypass,
+		StartedAt: time.Now().UTC(),
+	})
+
+	// Initial holdResume registers the placeholder ID and reports without --resume.
+	n.holdResume(t.Context(), n.hosts.Get(host.Herdr).(host.Launcher), pane, fallback, agentLaunch{
+		Agent:    cursorAgent,
+		Launcher: cursorAgent,
+		Model:    "gpt-5.3-codex",
+		Mode:     proto.ModeBypass,
+	})
+	waitFor(t, "initial placeholder cursor resume report", func() bool {
+		return len(f.trace("pane.report_agent_session")) >= 1
+	})
+	first := parseCursorResumeReport(t, f.trace("pane.report_agent_session")[0])
+	if first.PaneID != pane || first.Agent != cursorAgent || first.AgentSessionID != fallback {
+		t.Fatalf("initial report metadata = %+v, want pane %s agent cursor id %s", first, pane, fallback)
+	}
+	if len(first.ResumeArgv) != 2 || strings.Contains(first.ResumeArgv[1], "--resume") {
+		t.Fatalf("unlinked cursor resume must not include --resume: %+v", first.ResumeArgv)
+	}
+
+	a := host.Agent{
+		Agent:       cursorAgent,
+		PaneID:      pane,
+		Cwd:         cwd,
+		AgentStatus: proto.StatusIdle,
+		Title:       "cursor-agent",
+	}
+	n.setAgents([]host.Agent{a})
+
+	// Hook links the pane to cursor-cli-<cursorPaneConv>: n.launches updates and herdr gets --resume <uuid>.
+	cursorHook(t, n, pane, "sessionStart", cursorPaneConv, nil)
+	n.setAgents([]host.Agent{a})
+	linkedID := cursorIDPrefix + cursorPaneConv
+	waitFor(t, "linked cursor resume report", func() bool {
+		return len(f.trace("pane.report_agent_session")) >= 2
+	})
+	n.mu.Lock()
+	launchAfterLink := n.launches[pane]
+	n.mu.Unlock()
+	if launchAfterLink.ID != linkedID {
+		t.Fatalf("n.launches[%q].ID = %q, want %q", pane, launchAfterLink.ID, linkedID)
+	}
+	second := parseCursorResumeReport(t, f.trace("pane.report_agent_session")[1])
+	wantCmd1 := withHerdrAgent(resumeHerdrAgent(cursorAgent), "cursor-agent --model gpt-5.3-codex --trust --force --resume "+cursorPaneConv)
+	wantArgv1 := inAgentEnv(n.dir, wantCmd1, dquote)
+	if second.PaneID != pane || second.Agent != cursorAgent || second.AgentSessionID != linkedID ||
+		len(second.ResumeArgv) != 2 || second.ResumeArgv[0] != "eval" || second.ResumeArgv[1] != wantArgv1 {
+		t.Fatalf("linked resume report:\ngot:  %+v\nwant: %s", second, wantArgv1)
+	}
+
+	// Switching conversation (/new) updates n.launches and reports --resume <cursorPaneOther>.
+	cursorHook(t, n, pane, "sessionStart", cursorPaneOther, nil)
+	n.setAgents([]host.Agent{a})
+	switchedID := cursorIDPrefix + cursorPaneOther
+	waitFor(t, "switched cursor resume report", func() bool {
+		return len(f.trace("pane.report_agent_session")) >= 3
+	})
+	n.mu.Lock()
+	launchAfterSwitch := n.launches[pane]
+	n.mu.Unlock()
+	if launchAfterSwitch.ID != switchedID {
+		t.Fatalf("n.launches[%q].ID after switch = %q, want %q", pane, launchAfterSwitch.ID, switchedID)
+	}
+	third := parseCursorResumeReport(t, f.trace("pane.report_agent_session")[2])
+	wantCmd2 := withHerdrAgent(resumeHerdrAgent(cursorAgent), "cursor-agent --model gpt-5.3-codex --trust --force --resume "+cursorPaneOther)
+	wantArgv2 := inAgentEnv(n.dir, wantCmd2, dquote)
+	if third.AgentSessionID != switchedID || len(third.ResumeArgv) != 2 || third.ResumeArgv[1] != wantArgv2 {
+		t.Fatalf("switched resume report:\ngot:  %+v\nwant: %s", third, wantArgv2)
+	}
+}
+
+// After a node restart (n.launches empty), backfillResume reports --resume <uuid> (preserving model and mode) for a
+// Persona-started Cursor pane, while leaving a manually started Cursor pane (no persisted Launcher) untouched.
+func TestCursorBackfillResumeAfterRestart(t *testing.T) {
+	n, f, home := herdrNode(t)
+	t.Setenv("PERSONA_CURSOR_HOME", "")
+	root := filepath.Join(home, ".cursor")
+	cwd := filepath.Join(home, "proj")
+	if err := os.MkdirAll(cwd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeCursorPaneChat(t, root, cwd, cursorPaneConv, "Persona Started", time.Now(),
+		cursorLine("user", "<user_query>\nhi\n</user_query>"), cursorTurnEnded)
+	writeCursorPaneChat(t, root, cwd, cursorPaneOther, "Manual Started", time.Now(),
+		cursorLine("user", "<user_query>\nmanual\n</user_query>"), cursorTurnEnded)
+
+	const (
+		personaPane = "w1:p21"
+		manualPane  = "w1:p22"
+	)
+	personaID := cursorIDPrefix + cursorPaneConv
+	manualID := cursorIDPrefix + cursorPaneOther
+
+	n.state.put(personaID, sessionState{
+		Pane:      personaPane,
+		Launcher:  cursorAgent,
+		Cwd:       cwd,
+		Model:     "gpt-5.3-codex",
+		AppMode:   proto.ModeBypass,
+		StartedAt: time.Now().UTC(),
+	})
+	// Manual pane has no Launcher in state (only Pane binding).
+	n.state.put(manualID, sessionState{
+		Pane:      manualPane,
+		Cwd:       cwd,
+		StartedAt: time.Now().UTC(),
+	})
+
+	cursorHook(t, n, personaPane, "sessionStart", cursorPaneConv, nil)
+	cursorHook(t, n, manualPane, "sessionStart", cursorPaneOther, nil)
+
+	f.reply("session.snapshot", snapshot(nil, nil, []any{
+		agentOf(cursorAgent, "", proto.StatusIdle, personaPane, "w1:t1", "w1", cwd, "cursor-agent"),
+		agentOf(cursorAgent, "", proto.StatusIdle, manualPane, "w1:t1", "w1", cwd, "cursor-agent"),
+	}, nil))
+	listSessions(t, n)
+
+	waitFor(t, "cursor backfill resume report", func() bool {
+		return len(f.trace("pane.report_agent_session")) > 0
+	})
+	n.resumeWait.Wait()
+
+	got := f.trace("pane.report_agent_session")
+	if len(got) != 1 {
+		t.Fatalf("backfill reports = %v, want 1 (Persona-started only)", got)
+	}
+	rep := parseCursorResumeReport(t, got[0])
+	wantCmd := withHerdrAgent(resumeHerdrAgent(cursorAgent), "cursor-agent --model gpt-5.3-codex --trust --force --resume "+cursorPaneConv)
+	wantArgv := inAgentEnv(n.dir, wantCmd, dquote)
+	if rep.PaneID != personaPane || rep.Source != resumeSource || rep.Agent != cursorAgent || rep.AgentSessionID != personaID ||
+		len(rep.ResumeArgv) != 2 || rep.ResumeArgv[0] != "eval" || rep.ResumeArgv[1] != wantArgv {
+		t.Fatalf("backfill report:\ngot:  %+v\nwant: %s", rep, wantArgv)
+	}
+}

@@ -1034,6 +1034,13 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 			}
 			if l, ok := n.launches[a.PaneID]; ok && l.ID == old {
 				l.ID = id
+				if a.Agent == cursorAgent {
+					l.Server = ""
+					movedLaunch, launchPane, launchPrevID, launchID := l, a.PaneID, old, id
+					moved = append(moved, func() {
+						n.reportCursorResumeMove(launchPane, launchPrevID, launchID, movedLaunch)
+					})
+				}
 				n.launches[a.PaneID] = l
 			}
 		} else if a.Agent == cursorAgent && isCursorSessionID(id) && n.panes[a.PaneID] != id {
@@ -1042,6 +1049,16 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 			prevBound := n.panes[a.PaneID]
 			n.panes[a.PaneID] = id
 			movedOld, movedPrev, movedID, movedPane := was[a.PaneID], prevBound, id, a.PaneID
+			if l, ok := n.launches[a.PaneID]; ok && l.Agent == cursorAgent && l.ID != id {
+				prevLaunchID := l.ID
+				l.ID = id
+				l.Server = ""
+				n.launches[a.PaneID] = l
+				movedLaunch := l
+				moved = append(moved, func() {
+					n.reportCursorResumeMove(movedPane, prevLaunchID, movedID, movedLaunch)
+				})
+			}
 			// After a node restart the pane may be linked on its first listing, so it never passes through the
 			// placeholder branch above: a start record still under the pane's own placeholder (cursor-<pane>) is the
 			// same pane's, and moves to the conversation so a Persona start stays Persona's.

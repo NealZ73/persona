@@ -687,9 +687,11 @@ the live pane uses `cursor-cli-<uuid>` directly (and excludes it from `sessions.
 - **Status** follows the reported turn (`docs/protocol/agent-states.md`, "Non-Claude herdr agents").
 - **Approvals** in a pane that is not in Allow all become permission cards (`docs/integrations/launchers.md`).
 - **Herdr restore.** When herdr restarts and restores a Persona-started Cursor pane, it relaunches `cursor-agent` with
-  the pane's launcher, model, `--trust` and mode flags, but `workAgentResume` (`server/internal/node/workagent.go`)
-  does not pass `--resume <uuid>`, so the restored pane starts a new conversation rather than resuming the previous
-  one (the prior conversation stays in Cursor's local history).
+  the pane's launcher, model, `--trust` and mode flags. Once the pane has been linked to a native conversation
+  (`cursor-cli-<uuid>`), the node updates the pane's resume record and reports `--resume <uuid>` to herdr (including
+  after `/new` or `/resume` moves the pane to another conversation, and via `backfillResume` after a node restart) so
+  the restored pane resumes that conversation. While a pane is still unlinked (`cursor-<pane>`), no `--resume` flag is
+  passed and the restored pane starts a new conversation.
 
 #### Companion
 

@@ -345,13 +345,22 @@ func agyModeFlags(mode string) string {
 
 // workAgentResume is how herdr resumes one Persona started: the same command with the session it was, when the agent
 // has a session id Persona can hand back. Pi uses the session file reported by herdr's pi integration. Agy uses a
-// verified native conversation ID when available. Without one, agy starts a new conversation. Cursor starts fresh.
+// verified native conversation ID when available. Cursor uses `--resume <uuid>` once linked to a native conversation
+// (`cursor-cli-<uuid>` or `<uuid>`). Without a linked conversation, agy and Cursor start fresh.
 func workAgentResume(kind, cmd, id string) string {
 	if kind == piAgent && id != "" {
 		return cmd + " --session " + dquote(id)
 	}
 	if kind == agyAgent && uuidRe.MatchString(id) {
 		return cmd + " --conversation " + id
+	}
+	if kind == cursorAgent {
+		if native, ok := cursorNativeID(id); ok {
+			return cmd + " --resume " + native
+		}
+		if cursorUUID.MatchString(id) {
+			return cmd + " --resume " + strings.ToLower(id)
+		}
 	}
 	return cmd
 }
