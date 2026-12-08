@@ -10,9 +10,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/update"
 )
 
 // Persona's report-only entries in the Cursor CLI's user hooks file (docs/integrations/runtimes.md "Cursor CLI
@@ -61,9 +63,33 @@ func isCursorPersonaEntry(raw json.RawMessage) bool {
 	return strings.Contains(e.Command, " hook ") && strings.Contains(e.Command, " "+nodeclient.CursorFlag+" ")
 }
 
-// cursorHooksWanted is Persona's entry for each event, from the stable binary path (~/.persona/bin) when it is this one.
+// cursorHookBuild is what a program says to `version -v` (update.BuildOf; tests swap it).
+var cursorHookBuild = update.BuildOf
+
+// cursorHookBin is the program the hook entries run: the stable persona-node (~/.persona/bin) when it is this build,
+// else this binary. The hub's computer keeps its node on personad, and a persona-node an earlier deploy left beside it
+// is another build that does not know --cursor: its hook would say nothing (the hub picks the node's program the same
+// way, update.SplitBeside).
+func cursorHookBin(bin, dir, home string) string {
+	stable := stableAgyHookBinIn(bin, dir, home)
+	if stable == bin || bin == "" {
+		return stable
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	theirs, err := cursorHookBuild(ctx, stable)
+	if err != nil || theirs == "" {
+		return bin
+	}
+	if mine, err := cursorHookBuild(ctx, bin); err != nil || mine != theirs {
+		return bin
+	}
+	return stable
+}
+
+// cursorHooksWanted is Persona's entry for each event, from cursorHookBin's program.
 func cursorHooksWanted(bin, dir, home string) map[string]json.RawMessage {
-	bin = stableAgyHookBinIn(bin, dir, home)
+	bin = cursorHookBin(bin, dir, home)
 	out := make(map[string]json.RawMessage, len(nodeclient.CursorEvents))
 	for _, ev := range nodeclient.CursorEvents {
 		b, err := marshalPlain(struct {

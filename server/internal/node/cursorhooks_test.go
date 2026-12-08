@@ -2,6 +2,7 @@ package node
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -196,5 +197,37 @@ func TestCursorHookCommandNamesANonDefaultHome(t *testing.T) {
 	}
 	if isCursorPersonaEntry(json.RawMessage(`{"command":"echo --cursor hook"}`)) {
 		t.Fatal("someone else's entry taken for Persona's")
+	}
+}
+
+// A persona-node beside personad runs the hooks only when it is the same build: the one an earlier deploy left on the
+// hub's computer does not know --cursor.
+func TestCursorHooksUsePersonaNodeOnlyOfTheSameBuild(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	personad, node := filepath.Join(bin, "personad"), filepath.Join(bin, "persona-node")
+	for _, p := range []string{personad, node} {
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	builds := map[string]string{personad: "v2", node: "v1"}
+	old := cursorHookBuild
+	cursorHookBuild = func(_ context.Context, p string) (string, error) { return builds[p], nil }
+	t.Cleanup(func() { cursorHookBuild = old })
+	t.Setenv("PERSONA_SPLIT_PROGRAMS", "")
+
+	if got := cursorHookBin(personad, dir, dir); got != personad {
+		t.Fatalf("another build: hooks run %s", got)
+	}
+	builds[node] = "v2"
+	if got := cursorHookBin(personad, dir, dir); got != node {
+		t.Fatalf("same build: hooks run %s", got)
+	}
+	if got := cursorHookBin(node, dir, dir); got != node {
+		t.Fatalf("persona-node itself: hooks run %s", got)
 	}
 }
