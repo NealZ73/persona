@@ -261,23 +261,35 @@ func (n *Node) cursorPaneStartModel(ctx context.Context, launcher, model, effort
 		cached = c
 	}
 	for _, m := range cached.Models {
-		if m.ID != model || len(m.EffortModels) == 0 {
+		if m.ID != model || (len(m.EffortOptions) == 0 && len(m.EffortModels) == 0) {
 			continue
 		}
 		want := cmp.Or(effort, m.DefaultEffort)
-		if concrete := m.EffortModels[want]; concrete != "" {
+		if concrete := cursorEffortModel(m, want); concrete != "" {
 			return concrete, nil
 		}
 		if effort != "" {
 			return "", fmt.Errorf("Cursor model %q does not offer effort %q", model, effort)
 		}
 		for _, level := range []string{"high", "medium", "xhigh", "max", "low", "minimal", "none"} {
-			if concrete := m.EffortModels[level]; concrete != "" {
+			if concrete := cursorEffortModel(m, level); concrete != "" {
 				return concrete, nil
 			}
 		}
 	}
 	return model, nil
+}
+
+func cursorEffortModel(m proto.AgentModel, level string) string {
+	if level == "" {
+		return ""
+	}
+	for _, opt := range m.EffortOptions {
+		if string(opt.ID) == level && opt.Model != "" {
+			return opt.Model
+		}
+	}
+	return m.EffortModels[level]
 }
 
 // cursorProgram is the Cursor CLI's program, as a start types it.

@@ -63,10 +63,14 @@ internal fun filteredEffortLevels(
     resolvedEfforts: List<String>? = null,
     fallback: List<String> = ModelProfileRules.EFFORT_LEVELS,
     currentEffort: String? = null,
+    effortRule: String? = null,
 ): List<String> {
     val matched = findAgentModel(modelId, models)
     val base = when {
+        effortRule == "none" -> emptyList()
+        matched?.effortOptions != null -> matched.effortOptions.map { it.id }
         matched != null && matched.efforts.isNotEmpty() -> matched.efforts
+        effortRule == "listed" -> emptyList()
         !resolvedEfforts.isNullOrEmpty() -> resolvedEfforts
         else -> fallback
     }

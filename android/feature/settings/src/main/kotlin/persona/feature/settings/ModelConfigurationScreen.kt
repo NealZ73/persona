@@ -436,6 +436,7 @@ private fun ModelPurposeDetails(models: ModelConfiguration?, purposeId: String, 
             models = state.modelList?.models.orEmpty(),
             resolvedEfforts = purpose.effectiveResolved?.modelEfforts?.takeIf { sameResolvedTarget },
             currentEffort = state.draft.effort,
+            effortRule = state.modelList?.effortRule,
         )
         val defaultEffort = purposeDefaultEffort(purpose, state.draft.provider, state.draft.model, state.modelList)
         val current = state.draft.effort

@@ -442,16 +442,26 @@ nonisolated enum ModelSettingsOwner: Equatable, Sendable {
     ) -> [String] {
         var base: [String]? = nil
         let trimmed = modelID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if let models = list?.models, !models.isEmpty {
+        if list?.effortRule == "none" {
+            base = []
+        } else if let models = list?.models, !models.isEmpty {
             let target = !trimmed.isEmpty ? trimmed : (resolved?.model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
             let row: AgentModel? = if !target.isEmpty {
-                models.first(where: { $0.id == target }) ?? models.first(where: { $0.resolved == target })
+                models.first(where: { $0.id == target })
+                    ?? models.first(where: { ($0.aliases ?? []).contains(target) })
+                    ?? models.first(where: { $0.resolved == target })
             } else {
                 models.first(where: \.isDefault)
             }
-            if let efforts = row?.efforts, !efforts.isEmpty {
+            if let opts = row?.effortOptions {
+                base = opts.map(\.id)
+            } else if let efforts = row?.efforts, !efforts.isEmpty {
                 base = efforts
+            } else if list?.effortRule == "listed" {
+                base = []
             }
+        } else if list?.effortRule == "listed" {
+            base = []
         }
         if base == nil, let fallback = resolved?.modelEfforts, !fallback.isEmpty {
             base = fallback

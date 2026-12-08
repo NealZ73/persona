@@ -1221,6 +1221,18 @@ nonisolated struct LocalCLIDefault: Codable, Hashable, Sendable {
     }
 }
 
+/// One server-supplied thinking effort choice on an `AgentModel`, in display order (weakest first).
+/// When picking this effort maps to a distinct concrete model ID, `model` names it; nil means the row's own ID is used.
+nonisolated struct ModelEffortOption: Codable, Hashable, Sendable, Identifiable {
+    var id: String
+    var model: String? = nil
+
+    init(id: String, model: String? = nil) {
+        self.id = id
+        self.model = model
+    }
+}
+
 /// What a launcher's agent offers in its own /model menu (`GET /api/v1/machines/{id}/launchers/{name}/models`,
 /// docs/assistant/model-config.md「Choosing a model for a new Agent」): Claude Code's aliases and its gateway's models, or Codex's model/list.
 nonisolated struct LauncherModels: Codable, Hashable, Sendable {
@@ -1239,12 +1251,15 @@ nonisolated struct LauncherModels: Codable, Hashable, Sendable {
     /// How the launcher's channel treats a model it does not list (#26266): "fixed" takes only its own, "passthrough"
     /// any ID. Absent (or empty) from an older hub: `isFixedModelPolicy` then decides from `locked` and the agent.
     var modelPolicy: String? = nil
+    /// Server-declared effort rule ("any", "listed", or "none"). Optional; nil falls back to legacy client rules.
+    var effortRule: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case agent, models, locked, machine
         case supportsStartModel = "supports_start_model"
         case localDefault = "local_default"
         case modelPolicy = "model_policy"
+        case effortRule = "effort_rule"
     }
 
     /// The agent takes a model ID typed by hand (#1644): Claude Code's `--model` / `/model` and Codex's `--model` take any
@@ -1277,6 +1292,9 @@ nonisolated struct AgentModel: Codable, Hashable, Sendable, Identifiable {
     /// The thinking efforts it takes, weakest first; nil or empty: none.
     var efforts: [String]?
     var defaultEffort: String?
+    /// Server-supplied ordered thinking effort choices, each optionally naming the concrete target model ID.
+    /// When present, clients render these verbatim without deriving per-agent effort rules.
+    var effortOptions: [ModelEffortOption]? = nil
     /// An ID the user typed before that ran, remembered on the hub for this computer and launcher (#1644); listed after
     /// the agent's own, most recent first, with no efforts (not known). It can be forgotten.
     var custom = false
@@ -1290,12 +1308,13 @@ nonisolated struct AgentModel: Codable, Hashable, Sendable, Identifiable {
 
     enum CodingKeys: String, CodingKey {
         case id, name, description, resolved, efforts, custom, aliases, orchestrator
-        case isDefault = "default", defaultEffort = "default_effort", effortModels = "effort_models"
+        case isDefault = "default", defaultEffort = "default_effort", effortOptions = "effort_options", effortModels = "effort_models"
     }
 
     init(id: String, name: String, description: String? = nil, resolved: String? = nil, isDefault: Bool = false,
          efforts: [String]? = nil, defaultEffort: String? = nil, custom: Bool = false, aliases: [String]? = nil,
-         effortModels: [String: String]? = nil, orchestrator: OrchestratorSpec? = nil) {
+         effortModels: [String: String]? = nil, orchestrator: OrchestratorSpec? = nil,
+         effortOptions: [ModelEffortOption]? = nil) {
         self.id = id
         self.name = name
         self.description = description
@@ -1303,6 +1322,7 @@ nonisolated struct AgentModel: Codable, Hashable, Sendable, Identifiable {
         self.isDefault = isDefault
         self.efforts = efforts
         self.defaultEffort = defaultEffort
+        self.effortOptions = effortOptions
         self.custom = custom
         self.aliases = aliases
         self.effortModels = effortModels
@@ -1318,10 +1338,25 @@ nonisolated struct AgentModel: Codable, Hashable, Sendable, Identifiable {
         isDefault = try c.decodeIfPresent(Bool.self, forKey: .isDefault) ?? false
         efforts = try c.decodeIfPresent([String].self, forKey: .efforts)
         defaultEffort = try c.decodeIfPresent(String.self, forKey: .defaultEffort)
+        effortOptions = try c.decodeIfPresent([ModelEffortOption].self, forKey: .effortOptions)
         custom = try c.decodeIfPresent(Bool.self, forKey: .custom) ?? false
         aliases = try c.decodeIfPresent([String].self, forKey: .aliases)
         effortModels = try c.decodeIfPresent([String: String].self, forKey: .effortModels)
         orchestrator = try c.decodeIfPresent(OrchestratorSpec.self, forKey: .orchestrator)
+    }
+
+    /// Selectable effort IDs: server-supplied `effortOptions` verbatim when present, else `efforts`.
+    var selectableEfforts: [String]? {
+        if let effortOptions { return effortOptions.map(\.id) }
+        return efforts
+    }
+
+    /// Concrete model ID run when `effort` is selected on this row, falling back to `effortModels` or `id`.
+    func modelID(forEffort effort: String) -> String {
+        if let opt = effortOptions?.first(where: { $0.id == effort }) {
+            return opt.model ?? id
+        }
+        return effortModels?[effort] ?? id
     }
 }
 

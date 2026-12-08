@@ -186,6 +186,9 @@ func (n *Node) launcherModels(ctx context.Context, name, agentType string, refre
 		}
 		res.Models = withGatewayModels(models, gateway)
 		res.LocalDefault = localDefault
+		if agent == cursorAgent {
+			res.EffortRule = proto.EffortRuleListed
+		}
 		return res, nil
 	})
 	if err != nil {
@@ -701,9 +704,11 @@ func cursorModelList(out []byte) ([]proto.AgentModel, error) {
 			}
 		}
 		var efforts []string
+		var effortOptions []proto.ModelEffortOption
 		for _, level := range uiEfforts {
-			if effortModels[level] != "" {
+			if concrete := effortModels[level]; concrete != "" {
 				efforts = append(efforts, level)
+				effortOptions = append(effortOptions, proto.ModelEffortOption{ID: proto.EffortID(level), Model: concrete})
 			}
 		}
 		defEffort := activeEffort
@@ -722,6 +727,7 @@ func cursorModelList(out []byte) ([]proto.AgentModel, error) {
 			Name:          stripCursorEffortName(g.items[0].name, g.fast),
 			Efforts:       efforts,
 			DefaultEffort: defEffort,
+			EffortOptions: effortOptions,
 			EffortModels:  effortModels,
 			Aliases:       aliases,
 		})

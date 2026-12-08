@@ -911,32 +911,53 @@ func TestCursorModelList(t *testing.T) {
 			t.Fatalf("row %d ID = %q, want %q (%+v)", i, got[i].ID, id, got[i])
 		}
 	}
-	// Folded standard row preserves current default, clean name, efforts, and concrete mapping.
+	// Folded standard row preserves current default, clean name, efforts, effort_options, and concrete mapping.
 	sol := got[1]
+	wantSolOpts := []proto.ModelEffortOption{
+		{ID: "low", Model: "gpt-6.2-sol-low"},
+		{ID: "high", Model: "gpt-6.2-sol-high"},
+		{ID: "xhigh", Model: "gpt-6.2-sol-xhigh"},
+	}
 	if sol.Name != "GPT-6.2 Sol" || !sol.Default || sol.DefaultEffort != "high" ||
 		!slices.Equal(sol.Efforts, []string{"low", "high", "xhigh"}) ||
+		!slices.Equal(sol.EffortOptions, wantSolOpts) ||
 		sol.EffortModels["xhigh"] != "gpt-6.2-sol-xhigh" {
 		t.Fatalf("unexpected folded sol row: %+v", sol)
 	}
 	// Fast track folds separately with "Fast" preserved in the display name.
 	solFast := got[2]
+	wantFastOpts := []proto.ModelEffortOption{
+		{ID: "low", Model: "gpt-6.2-sol-low-fast"},
+		{ID: "high", Model: "gpt-6.2-sol-high-fast"},
+	}
 	if solFast.Name != "GPT-6.2 Sol Fast" || solFast.Default ||
 		!slices.Equal(solFast.Efforts, []string{"low", "high"}) ||
+		!slices.Equal(solFast.EffortOptions, wantFastOpts) ||
 		solFast.EffortModels["low"] != "gpt-6.2-sol-low-fast" {
 		t.Fatalf("unexpected folded sol-fast row: %+v", solFast)
 	}
 	// Bare base ID alongside level siblings joins as medium.
 	codex := got[3]
+	wantCodexOpts := []proto.ModelEffortOption{
+		{ID: "low", Model: "gpt-5.3-codex-low"},
+		{ID: "medium", Model: "gpt-5.3-codex"},
+		{ID: "high", Model: "gpt-5.3-codex-high"},
+	}
 	if codex.Name != "Codex 5.3" || !slices.Equal(codex.Efforts, []string{"low", "medium", "high"}) ||
+		!slices.Equal(codex.EffortOptions, wantCodexOpts) ||
 		codex.EffortModels["medium"] != "gpt-5.3-codex" {
 		t.Fatalf("unexpected folded codex row: %+v", codex)
 	}
 	// -extra-high normalizes to xhigh.
-	if got[4].EffortModels["xhigh"] != "gpt-5.5-extra-high" {
+	if got[4].EffortModels["xhigh"] != "gpt-5.5-extra-high" ||
+		!slices.Equal(got[4].EffortOptions, []proto.ModelEffortOption{
+			{ID: "low", Model: "gpt-5.5-low"},
+			{ID: "xhigh", Model: "gpt-5.5-extra-high"},
+		}) {
 		t.Fatalf("expected extra-high normalized to xhigh: %+v", got[4])
 	}
 	// Singleton level-like ID without siblings stays untouched.
-	if got[5].Name != "Singleton High" || len(got[5].Efforts) != 0 {
+	if got[5].Name != "Singleton High" || len(got[5].Efforts) != 0 || len(got[5].EffortOptions) != 0 {
 		t.Fatalf("singleton row should not fold: %+v", got[5])
 	}
 
@@ -994,11 +1015,16 @@ printf 'Available models\n\nauto - Auto (default)\ncomposer-2.5 - Composer 2.5\n
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Agent != cursorAgent || res.Locked != "" || len(res.Models) != 3 {
+	if res.Agent != cursorAgent || res.EffortRule != proto.EffortRuleListed || res.Locked != "" || len(res.Models) != 3 {
 		t.Fatalf("got %+v", res)
 	}
-	if res.Models[0].ID != "auto" || res.Models[0].Name != "Auto" || !res.Models[0].Default ||
-		res.Models[1].ID != "composer-2.5" || res.Models[2].ID != "gpt-6.2-sol" || res.Models[2].Name != "GPT-6.2 Sol" {
+	if res.Models[0].ID != "auto" || res.Models[0].Name != "Auto" || !res.Models[0].Default || len(res.Models[0].EffortOptions) != 0 ||
+		res.Models[1].ID != "composer-2.5" || len(res.Models[1].EffortOptions) != 0 ||
+		res.Models[2].ID != "gpt-6.2-sol" || res.Models[2].Name != "GPT-6.2 Sol" ||
+		!slices.Equal(res.Models[2].EffortOptions, []proto.ModelEffortOption{
+			{ID: "low", Model: "gpt-6.2-sol-low"},
+			{ID: "high", Model: "gpt-6.2-sol-high"},
+		}) {
 		t.Fatalf("unexpected models: %+v", res.Models)
 	}
 	if got, err := n.cursorPaneStartModel(context.Background(), cursorAgent, "gpt-6.2-sol", "low"); err != nil || got != "gpt-6.2-sol-low" {
