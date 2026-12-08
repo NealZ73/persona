@@ -642,8 +642,11 @@ under `chats/<workspace>/<id>/` (`meta.json` with `hasConversation` and an absol
 `store.db`), and the matching transcript under `projects/<slug>/agent-transcripts/`. A transcript
 without CLI metadata is an editor chat and is skipped.
 
-The rows are read-only (`capabilities: {read: true}`, `status: offline`) and use the companion's
-ids (`cursor-cli-<uuid>`). The title is the metadata's `title`, else the first prompt without
+The rows are read-only (`capabilities: {read: true}`) and use the companion's ids
+(`cursor-cli-<uuid>`). A row updated in the last 72 hours is `idle`, as a recent Codex desktop thread, so the
+apps' running lists show it; an older one is `offline`. Items are the transcript's text and its `tool_use` calls
+(the tool name as Cursor writes it, its input clipped as any tool input), as the companion's prompt-v4 projection;
+the history generation is `cursor-v2`, so pages read before are reloaded. The title is the metadata's `title`, else the first prompt without
 Cursor's `<timestamp>`/`<user_query>` envelope. The live list shows the 80 newest conversations
 of the last 7 days. `sessions.history` lists every conversation in the window as source `cursor`.
 `session.items` (including seq ranges for chat navigation), `session.item` and `session.info`
@@ -652,6 +655,33 @@ committed records; a rewritten transcript gets a new `history`. Anything that wo
 conversation is refused as `unsupported`. When the companion runs as well, its rows win: the
 live list skips ids it already has, history skips ids a runtime answered, and calls go to the
 runtime that lists the session. A conversation therefore appears once.
+
+#### Cursor CLI panes
+
+A Cursor CLI that herdr runs in a pane is listed as the pane's row (`cursor-<pane>`). The node links that row to the
+conversation the pane runs and reads it like a stored one (`server/internal/node/cursor_pane.go`), whether or not
+Cursor's history is switched on: Persona started the pane, or the person runs it in a pane Persona shows. The
+conversation's own row (`cursor-cli-<uuid>`) is then left out of the list and of `sessions.history`, so it is one row.
+
+- **Hooks.** The node keeps report-only entries in Cursor's user hooks file, `~/.cursor/hooks.json`
+  (`server/internal/node/cursorhooks.go`): `<binary> hook --cursor <event>` for sessionStart, beforeSubmitPrompt,
+  beforeShellExecution, beforeMCPExecution, postToolUse, stop and sessionEnd, each with a 5-second timeout. It writes
+  them at node start when Cursor is on the computer and before each Cursor start, merging with the person's entries
+  (kept as they are, in order; Persona's are told apart by their command). `cursor-hooks.off` in the node's directory
+  keeps them out; `personad node cursor-hooks [status|install|uninstall]` manages them. The hook
+  (`server/internal/nodeclient/cursorhook.go`) reports the conversation id, the transcript path once Cursor names it,
+  a stop's status and the exact shell command or MCP tool, never the prompt, and always prints `{}` at once: Cursor's
+  own approvals decide as before. Outside a pane (the Cursor editor runs the same user hooks) it reads and dials nothing.
+- **Link.** sessionStart and beforeSubmitPrompt name the pane's conversation (a `/new` or `/resume` moves it); a
+  subagent's tool events do not. Reports from before Persona last started Cursor in that pane do not count. Without
+  reports, a pane Persona started is linked by a guess that must be unique: a conversation under
+  `chats/<md5(cwd)>/` created after the start whose title is the pane's terminal title. Two candidates link none.
+- **Reading.** `session.items` (seq ranges and chat navigation too), `session.item`, `session.info` and `session.watch`
+  read the linked transcript; the watch follows a link that changes or comes later and pushes the new history. A pane
+  not linked yet reads as one localized notice (`node-cursor.pane_unlinked`). The row's `rev`, preview and time
+  follow the transcript.
+- **Status** follows the reported turn (`docs/protocol/agent-states.md`, "Non-Claude herdr agents").
+- **Approvals** in a pane that is not in Allow all become permission cards (`docs/integrations/launchers.md`).
 
 #### Companion
 
