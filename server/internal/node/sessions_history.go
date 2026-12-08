@@ -87,8 +87,9 @@ func (n *Node) sessionsHistory(ctx context.Context, raw json.RawMessage) (sessio
 		var empty sessionhistory.Answer
 		return empty, err
 	}
+	linkedCursor := n.cursorPanes.linkedIDs()
 	exclude := func(s *proto.Session) bool {
-		return (ownedOnly && !n.startedByPersona(s)) || n.listBlocked(s.SessionID, s.Cwd)
+		return linkedCursor[s.SessionID] || (ownedOnly && !n.startedByPersona(s)) || n.listBlocked(s.SessionID, s.Cwd)
 	}
 	if p.Assistant {
 		return n.assistantSessionsHistory(ctx, q, after, ownedOnly, exclude), nil

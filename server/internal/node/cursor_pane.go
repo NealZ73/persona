@@ -1,15 +1,20 @@
 package node
 
 // Cursor CLI panes (docs/integrations/runtimes.md "Cursor CLI panes"). herdr runs cursor-agent in a pane and the node
-// lists it as the pane's row (cursor-<pane>); which Cursor conversation the pane runs comes from Persona's report-only
-// hooks (cursorhooks.go, nodeclient.RunCursorHook): sessionStart and beforeSubmitPrompt name the conversation, the
-// turn runs from beforeSubmitPrompt to stop. A pane without reports (the hooks switched off, a Cursor older than its
-// hooks) is linked by a guess that must be unique: a conversation in chats/<md5(cwd)>/ created after Persona started
-// the pane whose title is the pane's terminal title. More than one candidate links none.
+// lists it under its native conversation id (cursor-cli-<uuid>) once known, falling back to cursor-<pane> until then
+// (matching Claude Code / Codex / omp's single-ID model). Which Cursor conversation the pane runs comes from:
+//  1. Persona's report-only hooks (cursorhooks.go, nodeclient.RunCursorHook): sessionStart and beforeSubmitPrompt name
+//     the conversation, the turn runs from beforeSubmitPrompt to stop.
+//  2. The foreground process's open Cursor files (chats/<ws>/<uuid>/store.db or agent-transcripts/<uuid>.jsonl), which
+//     survives node restarts, manual starts, and --resume without hooks.
+//  3. The pane's persisted binding (n.panes, restored from n.state on restart).
+//  4. A unique guess for a pane Persona started: a conversation in chats/<md5(cwd)>/ created after Persona started
+//     the pane whose title is the pane's terminal title. More than one candidate links none.
 //
 // A linked pane reads that conversation's transcript like a stored one (cursor_history.go), whether or not Cursor's
-// history is switched on: Persona started it or the person runs it in a pane Persona shows. Its stored row
-// (cursor-cli-<uuid>) is left out of the list and the history, so the conversation is one row.
+// history is switched on: Persona started it or the person runs it in a pane Persona shows. Because the live pane uses
+// cursor-cli-<uuid> directly (and also marks it in seen / linked), the conversation is one row in the live list and
+// in sessions.history.
 
 import (
 	"bytes"
@@ -47,7 +52,30 @@ const (
 	cursorWriteFresh = 20 * time.Second
 	// cursorCommandFresh is how long a hook's command stays the one an approval on screen is about.
 	cursorCommandFresh = 10 * time.Minute
+	// cursorOpenFilesTimeout bounds one open-file probe of a Cursor foreground process.
+	cursorOpenFilesTimeout = 2 * time.Second
 )
+
+// cursorOpenFiles reads the file paths a process currently has open; tests may swap it.
+// Uses agyOpenFiles, which inspects /proc/<pid>/fd on Linux and /usr/sbin/lsof on macOS (no-op on Windows/other).
+// Because idle cursor-agent processes do not keep conversation files open, this is a supplementary signal (useful
+// during active I/O); persisted pane bindings in n.state are the primary restart-recovery path.
+var cursorOpenFiles = agyOpenFiles
+
+// isCursorSessionID reports whether id is a canonical Cursor CLI conversation id (cursor-cli-<uuid>).
+func isCursorSessionID(id string) bool {
+	_, ok := cursorNativeID(id)
+	return ok
+}
+
+// cursorNativeID extracts the lowercased native UUID from a canonical Cursor CLI session id (cursor-cli-<uuid>).
+func cursorNativeID(id string) (string, bool) {
+	native, ok := strings.CutPrefix(id, cursorIDPrefix)
+	if !ok || !cursorUUID.MatchString(native) {
+		return "", false
+	}
+	return strings.ToLower(native), true
+}
 
 // cursorPaneReport is what a pane's Cursor hooks last said.
 type cursorPaneReport struct {
@@ -72,6 +100,13 @@ type cursorGuess struct {
 	checked time.Time
 }
 
+// cursorProcProbe is the last open-file probe of a Cursor pane's foreground process.
+type cursorProcProbe struct {
+	pid     int
+	native  string
+	checked time.Time
+}
+
 // cursorTail is whether a transcript's last record ends a turn, for one size and mtime.
 type cursorTail struct {
 	size  int64
@@ -85,10 +120,18 @@ type cursorPanes struct {
 	reports  map[string]cursorPaneReport // pane -> what its hooks last said
 	launches map[string]cursorLaunch     // pane -> Persona's last start there
 	guesses  map[string]cursorGuess      // pane -> its last guess
+	procs    map[string]cursorProcProbe  // pane -> its foreground pid's open-file probe
 	paths    map[string]string           // uuid -> transcript path
 	missing  map[string]time.Time        // uuid -> when its transcript was last looked for in vain
 	tails    map[string]cursorTail       // transcript path -> its tail
 	linked   map[string]string           // cursor-cli-<uuid> -> the pane row that runs it, from the last list
+}
+
+func (c *cursorPanes) hasLaunch(pane string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.launches[pane]
+	return ok
 }
 
 func (c *cursorPanes) linkedIDs() map[string]bool {
@@ -113,6 +156,7 @@ func (n *Node) noteCursorLaunch(pane, cwd string, at time.Time) {
 	c.launches[pane] = cursorLaunch{cwd: cwd, at: at}
 	delete(c.reports, pane)
 	delete(c.guesses, pane)
+	delete(c.procs, pane)
 }
 
 // cursorHookKind handles a cursor.hook request: what the pane's Cursor said. A report without a pane or a valid
@@ -178,6 +222,7 @@ func (n *Node) cursorHookKind(req sockRequest) map[string]any {
 	next.event, next.at = rep.Event, now
 	c.reports[pane] = next
 	delete(c.guesses, pane)
+	delete(c.procs, pane)
 	c.mu.Unlock()
 	if prev.conversation != next.conversation || prev.turnAt.IsZero() != next.turnAt.IsZero() || prev.command != next.command {
 		if sig, ok := n.watcherSignal(host.ParsePane(pane).Kind); ok {
@@ -252,8 +297,113 @@ func (n *Node) cursorTranscriptOf(native string) string {
 	return found
 }
 
+// cursorOpenConversation extracts the single Cursor CLI conversation UUID open in files under root:
+//   - <root>/chats/<workspace>/<uuid>/... (e.g. store.db, store.db-wal, meta.json)
+//   - <root>/projects/<slug>/agent-transcripts/<uuid>/<uuid>.jsonl or .../<uuid>.jsonl
+//
+// Returns "" when none or more than one distinct UUID is open.
+func cursorOpenConversation(root string, files []string) string {
+	if root == "" || len(files) == 0 {
+		return ""
+	}
+	roots := []string{filepath.Clean(root)}
+	if real, err := filepath.EvalSymlinks(root); err == nil {
+		if clean := filepath.Clean(real); !slices.Contains(roots, clean) {
+			roots = append(roots, clean)
+		}
+	}
+	found := ""
+	for _, raw := range files {
+		p := strings.TrimSuffix(strings.TrimSpace(raw), " (deleted)")
+		if !filepath.IsAbs(p) {
+			continue
+		}
+		p = filepath.Clean(p)
+		native := ""
+		for _, r := range roots {
+			rel, err := filepath.Rel(r, p)
+			if err != nil || rel == "." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || rel == ".." {
+				continue
+			}
+			parts := strings.Split(filepath.ToSlash(rel), "/")
+			switch {
+			case len(parts) >= 3 && parts[0] == "chats" && cursorUUID.MatchString(parts[2]):
+				native = strings.ToLower(parts[2])
+			case len(parts) >= 4 && parts[0] == "projects" && parts[2] == "agent-transcripts":
+				cand := strings.TrimSuffix(parts[3], ".jsonl")
+				if cursorUUID.MatchString(cand) {
+					native = strings.ToLower(cand)
+				}
+			}
+			if native != "" {
+				break
+			}
+		}
+		if native == "" {
+			continue
+		}
+		if found != "" && found != native {
+			return ""
+		}
+		found = native
+	}
+	return found
+}
+
+// cursorProcessConversation inspects the open files of a's foreground process (Linux /proc/<pid>/fd, macOS lsof;
+// no-op on Windows) to identify its Cursor conversation when hooks have not reported yet. Because idle cursor-agent
+// processes do not keep conversation files open, this supplements the persisted pane binding rather than replacing it.
+// Cached per (pane, pid) for cursorGuessEvery.
+func (n *Node) cursorProcessConversation(a host.Agent) string {
+	if a.ForegroundPID <= 0 || a.PaneID == "" {
+		return ""
+	}
+	c := &n.cursorPanes
+	c.mu.Lock()
+	p, ok := c.procs[a.PaneID]
+	c.mu.Unlock()
+	if ok && p.pid == a.ForegroundPID && time.Since(p.checked) < cursorGuessEvery {
+		return p.native
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), cursorOpenFilesTimeout)
+	files, readable := cursorOpenFiles(ctx, a.ForegroundPID)
+	cancel()
+	native := ""
+	if readable {
+		native = cursorOpenConversation(cursorRoot(n.home), files)
+	}
+	c.mu.Lock()
+	if c.procs == nil {
+		c.procs = map[string]cursorProcProbe{}
+	}
+	c.procs[a.PaneID] = cursorProcProbe{pid: a.ForegroundPID, native: native, checked: time.Now()}
+	c.mu.Unlock()
+	return native
+}
+
+// cursorPaneSessionID resolves the canonical single session id (cursor-cli-<uuid>) for a live Cursor pane during
+// setAgentsAtGen. bound is n.panes[a.PaneID] read under n.mu by the caller. Returns "" when unlinked (placement.go
+// falls back to otherSession(a), i.e. cursor-<pane>, until linked).
+func (n *Node) cursorPaneSessionID(a host.Agent, bound string) string {
+	if r, ok := n.cursorPanes.report(a.PaneID); ok {
+		return cursorIDPrefix + r.conversation
+	}
+	taken := n.cursorClaimedElsewhere(a.PaneID)
+	if native := n.cursorProcessConversation(a); native != "" && !taken[native] {
+		return cursorIDPrefix + native
+	}
+	if native, ok := cursorNativeID(bound); ok && !n.cursorPanes.hasLaunch(a.PaneID) && !taken[native] {
+		return cursorIDPrefix + native
+	}
+	if native := n.cursorGuess(otherSession(a), a); native != "" {
+		return cursorIDPrefix + native
+	}
+	return ""
+}
+
 // cursorPaneLink is the conversation pane row id (agent a) runs and its transcript ("" until Cursor wrote it): from
-// the pane's hooks, else a unique guess. ok false when neither links one.
+// the pane's hooks, its canonical single id, its foreground process's open files, else a unique guess. ok false when
+// none links one. Never acquires n.mu (liveStatus may call it with n.mu held).
 func (n *Node) cursorPaneLink(id string, a host.Agent) (native, path string, ok bool) {
 	if r, ok := n.cursorPanes.report(a.PaneID); ok {
 		path := r.path
@@ -261,6 +411,12 @@ func (n *Node) cursorPaneLink(id string, a host.Agent) (native, path string, ok 
 			path = n.cursorTranscriptOf(r.conversation)
 		}
 		return r.conversation, path, true
+	}
+	if native, ok := cursorNativeID(id); ok {
+		return native, n.cursorTranscriptOf(native), true
+	}
+	if native := n.cursorProcessConversation(a); native != "" && !n.cursorClaimedElsewhere(a.PaneID)[native] {
+		return native, n.cursorTranscriptOf(native), true
 	}
 	native = n.cursorGuess(id, a)
 	if native == "" {
@@ -282,11 +438,16 @@ func (n *Node) cursorStartOf(id string, a host.Agent) (cursorLaunch, bool) {
 	if n.state == nil {
 		return cursorLaunch{}, false
 	}
-	st, ok := n.state.get(id)
-	if !ok || st.StartedAt.IsZero() || st.Pane != "" && st.Pane != a.PaneID {
-		return cursorLaunch{}, false
+	for _, key := range []string{id, otherSession(a)} {
+		if key == "" {
+			continue
+		}
+		st, ok := n.state.get(key)
+		if ok && !st.StartedAt.IsZero() && (st.Pane == "" || st.Pane == a.PaneID) {
+			return cursorLaunch{cwd: st.Cwd, at: st.StartedAt.Add(-cursorLaunchSlack)}, true
+		}
 	}
-	return cursorLaunch{cwd: st.Cwd, at: st.StartedAt.Add(-cursorLaunchSlack)}, true
+	return cursorLaunch{}, false
 }
 
 // cursorWorkspaceDir is Cursor's chats directory of a working directory: chats/<md5(cwd)>.
@@ -317,24 +478,46 @@ func (n *Node) cursorGuess(id string, a host.Agent) string {
 	guess := ""
 	if ok && title != "" {
 		var cwds []string
-		for _, d := range []string{launch.cwd, a.Cwd} {
-			if d != "" && !slices.Contains(cwds, d) {
-				cwds = append(cwds, d)
+		addCwd := func(d string) {
+			if d == "" {
+				return
+			}
+			for _, cand := range []string{d, filepath.Clean(d)} {
+				if cand != "" && !slices.Contains(cwds, cand) {
+					cwds = append(cwds, cand)
+				}
+			}
+			if real, err := filepath.EvalSymlinks(d); err == nil {
+				if clean := filepath.Clean(real); clean != "" && !slices.Contains(cwds, clean) {
+					cwds = append(cwds, clean)
+				}
 			}
 		}
+		addCwd(launch.cwd)
+		addCwd(a.Cwd)
 		taken := n.cursorClaimedElsewhere(a.PaneID)
 		var hits []string
 		for _, cwd := range cwds {
 			dir := cursorWorkspaceDir(cursorRoot(n.home), cwd)
 			for _, native := range cursorDirs(dir) {
-				if !cursorUUID.MatchString(native) || slices.Contains(hits, strings.ToLower(native)) {
+				lower := strings.ToLower(native)
+				if !cursorUUID.MatchString(native) || slices.Contains(hits, lower) {
 					continue
 				}
 				m, ok := readCursorChatMeta(filepath.Join(dir, native, "meta.json"))
-				if !ok || m.CreatedAtMs < launch.at.UnixMilli() || strings.TrimSpace(m.Title) != title {
+				if !ok || m.CreatedAtMs < launch.at.UnixMilli() {
 					continue
 				}
-				hits = append(hits, strings.ToLower(native))
+				chatTitle := strings.TrimSpace(m.Title)
+				if chatTitle == "" {
+					if tp := n.cursorTranscriptOf(lower); tp != "" {
+						chatTitle = strings.TrimSpace(cursorTranscriptTitle(tp))
+					}
+				}
+				if chatTitle != title {
+					continue
+				}
+				hits = append(hits, lower)
 			}
 		}
 		if len(hits) == 1 && !taken[hits[0]] {
@@ -350,7 +533,7 @@ func (n *Node) cursorGuess(id string, a host.Agent) string {
 	return guess
 }
 
-// cursorClaimedElsewhere are the conversations other panes' hooks or guesses name.
+// cursorClaimedElsewhere are the conversations other panes' hooks, process probes or guesses name.
 func (n *Node) cursorClaimedElsewhere(pane string) map[string]bool {
 	c := &n.cursorPanes
 	c.mu.Lock()
@@ -359,6 +542,11 @@ func (n *Node) cursorClaimedElsewhere(pane string) map[string]bool {
 	for p, r := range c.reports {
 		if p != pane && r.conversation != "" {
 			out[r.conversation] = true
+		}
+	}
+	for p, pr := range c.procs {
+		if p != pane && pr.native != "" {
+			out[pr.native] = true
 		}
 	}
 	for p, g := range c.guesses {

@@ -664,7 +664,8 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 		return n.sessionFromKnownProcess(pane)
 	}
 	m, onList := map[string]host.Agent{}, map[string]bool{}
-	var unknown, codex, family, opencode, botmux []host.Agent
+	var unknown, codex, family, opencode, cursor, botmux []host.Agent
+	cursorBound := map[string]string{}
 	other := map[string]host.Agent{} // terminal-only agents by their row id (opencode.go)
 	contested := contest{}           // sessions live in two hosts at once: an owner is picked below (ownership.go)
 	procs := n.liveClaudes()
@@ -695,7 +696,14 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 			codex = append(codex, a)
 			continue
 		}
-		if a.Agent == cursorAgent || a.Agent == agyAgent { // a work agent herdr detects (workagent.go): its own row
+		if a.Agent == cursorAgent { // its native conversation id (cursor-cli-<uuid>), falling back to cursor-<pane> (cursor_pane.go)
+			cursor = append(cursor, a)
+			if a.PaneID != "" {
+				cursorBound[a.PaneID] = n.panes[a.PaneID]
+			}
+			continue
+		}
+		if a.Agent == agyAgent { // a work agent herdr detects (workagent.go): its own row
 			if id := otherSession(a); id != "" {
 				other[id] = a
 			}
@@ -773,6 +781,17 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 		id := n.opencodeSession(a)
 		if id == "" {
 			id = otherSession(a) // herdr reported no session id (an older integration): the pane is the row, terminal only
+		}
+		if id != "" {
+			if _, taken := m[id]; !taken {
+				m[id] = a
+			}
+		}
+	}
+	for _, a := range cursor {
+		id := n.cursorPaneSessionID(a, cursorBound[a.PaneID])
+		if id == "" || liveTaken(m, id) {
+			id = otherSession(a)
 		}
 		if id != "" {
 			if _, taken := m[id]; !taken {
@@ -956,25 +975,94 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 	if n.idAlias == nil {
 		n.idAlias = map[string]paneAlias{}
 	}
+	if n.panes == nil {
+		n.panes = map[string]string{}
+	}
 	live := map[string]bool{}
 	for id, a := range m {
 		if a.PaneID == "" {
 			continue
 		}
 		live[a.PaneID] = true
-		if old := was[a.PaneID]; old != "" && old != id && !validID(old) && piFamily(a.Agent) {
+		if old := was[a.PaneID]; old != "" && old != id &&
+			(!validID(old) && piFamily(a.Agent) || a.Agent == cursorAgent && !isCursorSessionID(old) && isCursorSessionID(id)) {
+			prevBound := n.panes[a.PaneID]
 			n.idAlias[old] = paneAlias{id: id, pane: a.PaneID}
 			// The pane is the session's now: herdr's restore and a later send find the real id (herdrresume.go stays
 			// out of a fallback id it cannot resume).
 			n.panes[a.PaneID] = id
+			movedOld, movedPrev, movedID, movedPane := old, prevBound, id, a.PaneID
 			if st, ok := n.state.get(old); ok {
 				st.Pane = a.PaneID
-				moved = append(moved, func() { n.state.put(id, st) })
+				movedSt := st
+				moved = append(moved, func() {
+					n.state.put(movedID, movedSt)
+					for _, stale := range []string{movedOld, movedPrev} {
+						if stale == "" || stale == movedID {
+							continue
+						}
+						n.state.update(stale, func(v *sessionState) bool {
+							if v.Pane != movedPane {
+								return false
+							}
+							v.Pane = ""
+							return true
+						})
+					}
+				})
+			} else if a.Agent == cursorAgent {
+				// Manual Cursor pane (no prior Persona start record): persist only the pane binding so a node
+				// restart restores cursor-cli-<uuid> without marking the session as StartedByPersona.
+				moved = append(moved, func() {
+					n.state.updateOrCreate(movedID, sessionState{}, func(v *sessionState) bool {
+						if v.Pane == movedPane {
+							return false
+						}
+						v.Pane = movedPane
+						return true
+					})
+					if movedPrev != "" && movedPrev != movedID {
+						n.state.update(movedPrev, func(v *sessionState) bool {
+							if v.Pane != movedPane {
+								return false
+							}
+							v.Pane = ""
+							return true
+						})
+					}
+				})
 			}
 			if l, ok := n.launches[a.PaneID]; ok && l.ID == old {
 				l.ID = id
 				n.launches[a.PaneID] = l
 			}
+		} else if a.Agent == cursorAgent && isCursorSessionID(id) && n.panes[a.PaneID] != id {
+			// Keep n.panes and persisted pane binding pointing at the pane's current Cursor conversation (first link
+			// or /new / /resume). Never carry over task/model/history metadata from a different prior conversation.
+			prevBound := n.panes[a.PaneID]
+			n.panes[a.PaneID] = id
+			movedOld, movedPrev, movedID, movedPane := was[a.PaneID], prevBound, id, a.PaneID
+			moved = append(moved, func() {
+				n.state.updateOrCreate(movedID, sessionState{}, func(v *sessionState) bool {
+					if v.Pane == movedPane {
+						return false
+					}
+					v.Pane = movedPane
+					return true
+				})
+				for _, stale := range []string{movedOld, movedPrev} {
+					if stale == "" || stale == movedID {
+						continue
+					}
+					n.state.update(stale, func(v *sessionState) bool {
+						if v.Pane != movedPane {
+							return false
+						}
+						v.Pane = ""
+						return true
+					})
+				}
+			})
 		}
 	}
 	for pane, thread := range n.codexManual {

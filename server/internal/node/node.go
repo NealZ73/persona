@@ -1789,6 +1789,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		// Manager-leased app_server or terminal route bypasses runtime interception (#12604).
 	} else if pane, a, held := n.agyOpenCall(method, p.SessionID); held {
 		return n.agyHeldCall(ctx, method, p.SessionID, pane, a, params, paneMessage{Text: p.Text, Images: p.Images, Source: p.MessageSource})
+	} else if a, ok := n.agent(p.SessionID); ok && a.Agent == cursorAgent {
+		// A live Cursor pane owns its conversation (cursor-cli-<uuid> or fallback cursor-<pane>) ahead of both the
+		// optional cursor-cli companion and the built-in disk history reader, so send/interrupt/approve/terminal work.
+		if res, err, handled := n.workAgentCalls(ctx, method, p.SessionID, a, params, paneMessage{Text: p.Text, Images: p.Images, Source: p.MessageSource}); handled {
+			return res, err
+		}
 	} else if h, err := n.runtimeFor(ctx, method, p.SessionID); err != nil {
 		return nil, err
 	} else if h != nil {

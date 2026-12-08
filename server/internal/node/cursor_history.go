@@ -201,7 +201,8 @@ func scanCursor(root string, titles map[string]cursorTitleEntry) ([]cursorChat, 
 			if !cursorUUID.MatchString(native) {
 				continue
 			}
-			if _, seen := metas[native]; seen {
+			lower := strings.ToLower(native)
+			if _, seen := metas[lower]; seen {
 				continue
 			}
 			dir := filepath.Join(chats, ws, native)
@@ -212,13 +213,14 @@ func scanCursor(root string, titles map[string]cursorTitleEntry) ([]cursorChat, 
 			if !ok || !m.HasConversation || !filepath.IsAbs(m.Cwd) {
 				continue
 			}
-			metas[native] = m
+			metas[lower] = m
 		}
 	}
 	kept := map[string]cursorTitleEntry{}
 	byID := map[string]cursorChat{}
 	consider := func(native, path string) {
-		m, ok := metas[native]
+		lower := strings.ToLower(native)
+		m, ok := metas[lower]
 		if !ok {
 			return
 		}
@@ -226,7 +228,7 @@ func scanCursor(root string, titles map[string]cursorTitleEntry) ([]cursorChat, 
 		if err != nil || !st.Mode().IsRegular() || st.Size() > cursorTranscriptMax {
 			return
 		}
-		id := cursorIDPrefix + native
+		id := cursorIDPrefix + lower
 		if prev, ok := byID[id]; ok && !st.ModTime().After(prev.Modified) {
 			return
 		}
@@ -639,9 +641,12 @@ func (n *Node) cursorHistory(q sessionhistory.Query, ownedOnly bool, runtimeIDs 
 	return sessionhistory.Sorted(out)
 }
 
-// cursorStored: a call about a Cursor CLI conversation this reader answers (a runtime listing it comes first).
+// cursorStored: a call about a Cursor CLI conversation this reader answers (a live pane or a runtime listing it comes first).
 func (n *Node) cursorStored(method, id string) bool {
 	if !strings.HasPrefix(method, "session.") || method == "session.start" {
+		return false
+	}
+	if _, live := n.agent(id); live {
 		return false
 	}
 	_, ok := n.cursorChat(id)

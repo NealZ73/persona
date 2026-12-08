@@ -658,10 +658,11 @@ runtime that lists the session. A conversation therefore appears once.
 
 #### Cursor CLI panes
 
-A Cursor CLI that herdr runs in a pane is listed as the pane's row (`cursor-<pane>`). The node links that row to the
-conversation the pane runs and reads it like a stored one (`server/internal/node/cursor_pane.go`), whether or not
-Cursor's history is switched on: Persona started the pane, or the person runs it in a pane Persona shows. The
-conversation's own row (`cursor-cli-<uuid>`) is then left out of the list and of `sessions.history`, so it is one row.
+A Cursor CLI that herdr runs in a pane is listed under its native conversation id (`cursor-cli-<uuid>`) once known,
+falling back to the pane's placeholder id (`cursor-<pane>`, aliased automatically once upgraded) only until linked
+(`server/internal/node/cursor_pane.go`, `placement.go`). The node reads the linked transcript like a stored one whether
+or not Cursor's history is switched on: Persona started the pane, or the person runs it in a pane Persona shows. Because
+the live pane uses `cursor-cli-<uuid>` directly (and excludes it from `sessions.history`), the conversation is one row.
 
 - **Hooks.** The node keeps report-only entries in Cursor's user hooks file, `~/.cursor/hooks.json`
   (`server/internal/node/cursorhooks.go`): `<binary> hook --cursor <event>` for sessionStart, beforeSubmitPrompt,
@@ -674,7 +675,9 @@ conversation's own row (`cursor-cli-<uuid>`) is then left out of the list and of
   own approvals decide as before. Outside a pane (the Cursor editor runs the same user hooks) it reads and dials nothing.
 - **Link.** sessionStart and beforeSubmitPrompt name the pane's conversation (a `/new` or `/resume` moves it); a
   subagent's tool events do not. Reports from before Persona last started Cursor in that pane do not count. Without
-  reports, a pane Persona started is linked by a guess that must be unique: a conversation under
+  reports (for example after a node restart, a manual start, or `--resume`), the node probes the foreground process's
+  open Cursor files (`chats/<workspace>/<uuid>/store.db` or `agent-transcripts/<uuid>.jsonl`), then falls back to the
+  pane's persisted binding (`n.panes`), and finally to a unique guess for a pane Persona started: a conversation under
   `chats/<md5(cwd)>/` created after the start whose title is the pane's terminal title. Two candidates link none.
 - **Reading.** `session.items` (seq ranges and chat navigation too), `session.item`, `session.info` and `session.watch`
   read the linked transcript; the watch follows a link that changes or comes later and pushes the new history. A pane

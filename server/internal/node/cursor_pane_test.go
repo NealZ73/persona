@@ -303,3 +303,253 @@ func TestCursorRowIdleWhenRecent(t *testing.T) {
 		t.Fatalf("73 hours: %s", r.Status)
 	}
 }
+
+// A live Cursor pane upgrades from its fallback id (cursor-<pane>) to its canonical single id (cursor-cli-<uuid>) once
+// linked, aliases the fallback id so in-flight callers keep working, migrates persisted state, and never lists the
+// conversation twice alongside cursorOfflineRows.
+func TestCursorPaneSingleIDFromHookAndAlias(t *testing.T) {
+	n, home := testNode(t)
+	t.Setenv("PERSONA_CURSOR_HOME", "")
+	root := filepath.Join(home, ".cursor")
+	writeCursorPaneChat(t, root, cursorPaneCwd, cursorPaneConv, "Git Status Report", time.Now(),
+		cursorLine("user", "<user_query>\nrun git status\n</user_query>"),
+		cursorLine("assistant", "clean tree"), cursorTurnEnded)
+	n.setCursorHistory(true)
+
+	fallback, a := cursorPaneAgent(proto.StatusIdle, "cursor-agent")
+	n.state.put(fallback, sessionState{Pane: cursorPane, Launcher: cursorAgent, Cwd: cursorPaneCwd, StartedAt: time.Now().UTC()})
+	n.setAgents([]host.Agent{a})
+	if _, ok := n.agent(fallback); !ok {
+		t.Fatalf("unlinked pane not listed under fallback id %q", fallback)
+	}
+
+	// Hook names the conversation: the pane upgrades to cursor-cli-<uuid>, aliases cursor-w5-p1, and migrates state.
+	cursorHook(t, n, cursorPane, "sessionStart", cursorPaneConv, nil)
+	n.setAgents([]host.Agent{a})
+	want := cursorIDPrefix + cursorPaneConv
+	if _, ok := n.agent(want); !ok {
+		t.Fatalf("linked pane not listed under canonical id %q", want)
+	}
+	if _, ok := n.agent(fallback); ok {
+		t.Fatalf("fallback id %q still present after upgrade to %q", fallback, want)
+	}
+	if got := n.resolveAlias(fallback); got != want {
+		t.Fatalf("resolveAlias(%q) = %q, want %q", fallback, got, want)
+	}
+	if st, ok := n.state.get(want); !ok || st.Pane != cursorPane {
+		t.Fatalf("state not migrated to %q: %+v %v", want, st, ok)
+	}
+	if n.cursorStored("session.send", want) {
+		t.Fatalf("cursorStored must yield to the live pane for %q", want)
+	}
+
+	// sessionList contains only the single live row (no duplicate offline row, no fallback row).
+	rows := n.sessionList(context.Background(), false)
+	var cursorRows []proto.Session
+	for _, r := range rows {
+		if r.Agent == cursorAgent {
+			cursorRows = append(cursorRows, r)
+		}
+	}
+	if len(cursorRows) != 1 || cursorRows[0].SessionID != want || cursorRows[0].PaneID != cursorPane ||
+		cursorRows[0].Capabilities == nil || !cursorRows[0].Capabilities.Send {
+		t.Fatalf("expected single live cursor row %q, got %+v", want, cursorRows)
+	}
+
+	// /new switches the pane to another conversation; only the Pane moves, not TaskID/Model/Launcher metadata.
+	n.state.update(want, func(v *sessionState) bool {
+		v.TaskID, v.Model = "task-123", "gpt-5"
+		return true
+	})
+	writeCursorPaneChat(t, root, cursorPaneCwd, cursorPaneOther, "Next", time.Now(),
+		cursorLine("user", "<user_query>\nnext\n</user_query>"), cursorTurnEnded)
+	cursorHook(t, n, cursorPane, "sessionStart", cursorPaneOther, nil)
+	n.setAgents([]host.Agent{a})
+	nextID := cursorIDPrefix + cursorPaneOther
+	if _, ok := n.agent(nextID); !ok {
+		t.Fatalf("pane did not move to %q after /new", nextID)
+	}
+	if _, ok := n.agent(want); ok {
+		t.Fatalf("old conversation %q still live after /new", want)
+	}
+	if st, ok := n.state.get(nextID); !ok || st.Pane != cursorPane || st.TaskID != "" || st.Model != "" || st.Launcher != "" {
+		t.Fatalf("new conversation %q after /new should only carry Pane, got %+v %v", nextID, st, ok)
+	}
+	if st, ok := n.state.get(want); !ok || st.Pane != "" || st.TaskID != "task-123" || st.Model != "gpt-5" {
+		t.Fatalf("old conversation %q should keep its metadata with Pane cleared, got %+v %v", want, st, ok)
+	}
+}
+
+// Without hooks or Persona launch state (manual start or node restart), the foreground process's open Cursor files
+// identify the pane directly as cursor-cli-<uuid>.
+func TestCursorPaneSingleIDFromOpenFiles(t *testing.T) {
+	n, home := testNode(t)
+	t.Setenv("PERSONA_CURSOR_HOME", "")
+	root := filepath.Join(home, ".cursor")
+	writeCursorPaneChat(t, root, cursorPaneCwd, cursorPaneConv, "Manual Chat", time.Now(),
+		cursorLine("user", "<user_query>\nhi\n</user_query>"), cursorTurnEnded)
+
+	orig := cursorOpenFiles
+	t.Cleanup(func() { cursorOpenFiles = orig })
+	storeDB := filepath.Join(cursorWorkspaceDir(root, cursorPaneCwd), cursorPaneConv, "store.db")
+	cursorOpenFiles = func(_ context.Context, pid int) ([]string, bool) {
+		switch pid {
+		case 4242:
+			return []string{"/dev/pts/1", storeDB + " (deleted)"}, true
+		case 4243:
+			otherDB := filepath.Join(cursorWorkspaceDir(root, cursorPaneCwd), cursorPaneOther, "store.db")
+			return []string{storeDB, otherDB}, true // ambiguous: two conversations
+		default:
+			return nil, false
+		}
+	}
+
+	_, a := cursorPaneAgent(proto.StatusIdle, "cursor-agent")
+	a.ForegroundPID = 4242
+	n.setAgents([]host.Agent{a})
+	want := cursorIDPrefix + cursorPaneConv
+	if _, ok := n.agent(want); !ok {
+		t.Fatalf("process open-file probe did not list pane as %q", want)
+	}
+
+	// Ambiguous open files (two distinct UUIDs) fall back to cursor-<pane>.
+	b := host.Agent{Agent: cursorAgent, PaneID: "w9:p1", AgentStatus: proto.StatusIdle, Cwd: cursorPaneCwd, ForegroundPID: 4243}
+	n.setAgents([]host.Agent{b})
+	if _, ok := n.agent(otherSession(b)); !ok {
+		t.Fatalf("ambiguous open-file probe did not fall back to %q", otherSession(b))
+	}
+}
+
+// After a node restart, a persisted pane binding in n.panes restores cursor-cli-<uuid> before any new hook fires,
+// while a fresh Persona launch on that pane ignores any stale binding.
+func TestCursorPaneSingleIDRestoresFromPersistedBinding(t *testing.T) {
+	n, home := testNode(t)
+	t.Setenv("PERSONA_CURSOR_HOME", "")
+	writeCursorPaneChat(t, filepath.Join(home, ".cursor"), cursorPaneCwd, cursorPaneConv, "Restored", time.Now().Add(-time.Minute),
+		cursorLine("user", "<user_query>\nhi\n</user_query>"), cursorTurnEnded)
+
+	want := cursorIDPrefix + cursorPaneConv
+	n.bindPane(cursorPane, want)
+
+	fallback, a := cursorPaneAgent(proto.StatusIdle, "Restored")
+	n.setAgents([]host.Agent{a})
+	if _, ok := n.agent(want); !ok {
+		t.Fatalf("persisted binding did not restore pane as %q", want)
+	}
+
+	// A fresh Persona launch in the same pane must not reuse the stale binding.
+	n.noteCursorLaunch(cursorPane, cursorPaneCwd, time.Now())
+	n.setAgents([]host.Agent{a})
+	if _, ok := n.agent(fallback); !ok {
+		t.Fatalf("fresh launch reused stale persisted binding instead of fallback %q", fallback)
+	}
+}
+
+// A manually started Cursor pane (no prior Persona start record) persists its pane binding when linked by a hook,
+// so a fresh Node instance after restart still lists the idle conversation as a single row without marking it
+// StartedByPersona.
+func TestCursorPaneManualHookPersistsAcrossRestart(t *testing.T) {
+	n1, home := testNode(t)
+	t.Setenv("PERSONA_CURSOR_HOME", "")
+	root := filepath.Join(home, ".cursor")
+	writeCursorPaneChat(t, root, cursorPaneCwd, cursorPaneConv, "Manual Restart", time.Now().Add(-time.Minute),
+		cursorLine("user", "<user_query>\nhello\n</user_query>"),
+		cursorLine("assistant", "world"), cursorTurnEnded)
+	n1.setCursorHistory(true)
+
+	// Capture every persisted session state write as the hub would store it.
+	saved := map[string]sessionState{}
+	n1.state.persist = func(id string, v sessionState) { saved[id] = v }
+
+	_, a := cursorPaneAgent(proto.StatusIdle, "cursor-agent")
+	n1.setAgents([]host.Agent{a})
+	cursorHook(t, n1, cursorPane, "sessionStart", cursorPaneConv, nil)
+	n1.setAgents([]host.Agent{a})
+
+	want := cursorIDPrefix + cursorPaneConv
+	if st, ok := saved[want]; !ok || st.Pane != cursorPane || st.Launcher != "" {
+		t.Fatalf("manual hook link did not persist pane-only state for %q: %+v %v", want, st, ok)
+	}
+	if n1.startedByPersona(&proto.Session{SessionID: want}) {
+		t.Fatalf("manual cursor session %q was wrongly marked StartedByPersona", want)
+	}
+
+	// Simulate a node restart: brand-new Node with empty cursorPanes.reports and no open-file probe (ForegroundPID 0),
+	// restoring n.state and n.panes the same way fetchState does.
+	n2, _ := testNode(t)
+	n2.home = home
+	n2.state.merge(saved)
+	n2.panes = map[string]string{}
+	for pane, id := range n2.state.panes() {
+		n2.panes[pane] = id
+	}
+	n2.setCursorHistory(true)
+	n2.setAgents([]host.Agent{a})
+
+	rows := n2.sessionList(context.Background(), false)
+	var cursorRows []proto.Session
+	for _, r := range rows {
+		if r.Agent == cursorAgent {
+			cursorRows = append(cursorRows, r)
+		}
+	}
+	if len(cursorRows) != 1 || cursorRows[0].SessionID != want || cursorRows[0].PaneID != cursorPane {
+		t.Fatalf("after restart, want single live row %q, got %+v", want, cursorRows)
+	}
+	if n2.startedByPersona(&cursorRows[0]) {
+		t.Fatalf("after restart, manual cursor session %q was wrongly marked StartedByPersona", want)
+	}
+}
+
+// A client or task still addressing the pre-upgrade fallback id (cursor-<pane>) after the pane upgrades to
+// cursor-cli-<uuid> continues to reach the live pane for session.items, session.info, and session.send.
+func TestCursorPaneFallbackAliasRoutesRPCs(t *testing.T) {
+	n, f, home := herdrNode(t)
+	t.Setenv("PERSONA_CURSOR_HOME", "")
+	root := filepath.Join(home, ".cursor")
+	writeCursorPaneChat(t, root, cursorPaneCwd, cursorPaneConv, "Continue Chat", time.Now(),
+		cursorLine("user", "<user_query>\nfirst\n</user_query>"),
+		cursorLine("assistant", "done"), cursorTurnEnded)
+	n.setCursorHistory(true)
+
+	f.reply("agent.prompt", map[string]any{"ok": true})
+
+	fallback, a := cursorPaneAgent(proto.StatusIdle, "cursor-agent")
+	n.setAgents([]host.Agent{a})
+	cursorHook(t, n, cursorPane, "sessionStart", cursorPaneConv, nil)
+	n.setAgents([]host.Agent{a})
+
+	// session.items using the old fallback id returns the linked transcript.
+	itemsRaw, err := nodeCall(t, n, "session.items", map[string]any{"session_id": fallback, "limit": 50})
+	if err != nil {
+		t.Fatalf("session.items via fallback %q: %v", fallback, err)
+	}
+	var itemsRes struct {
+		Items []proto.Item `json:"items"`
+	}
+	if err := json.Unmarshal(itemsRaw, &itemsRes); err != nil || len(itemsRes.Items) != 2 || itemsRes.Items[1].Text != "done" {
+		t.Fatalf("session.items via fallback = %s (%v)", itemsRaw, err)
+	}
+
+	// session.info using the old fallback id resolves to the canonical native conversation.
+	infoRaw, err := nodeCall(t, n, "session.info", map[string]any{"session_id": fallback})
+	if err != nil {
+		t.Fatalf("session.info via fallback %q: %v", fallback, err)
+	}
+	var infoRes struct {
+		SessionID       string `json:"session_id"`
+		NativeSessionID string `json:"native_session_id"`
+	}
+	if err := json.Unmarshal(infoRaw, &infoRes); err != nil || infoRes.SessionID != cursorIDPrefix+cursorPaneConv || infoRes.NativeSessionID != cursorPaneConv {
+		t.Fatalf("session.info via fallback = %s (%v)", infoRaw, err)
+	}
+
+	// session.send using the old fallback id drives the live herdr pane (not refused as read-only).
+	if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": fallback, "text": "follow up"}); err != nil {
+		t.Fatalf("session.send via fallback %q: %v", fallback, err)
+	}
+	prompts := f.trace("agent.prompt")
+	if len(prompts) != 1 || !strings.Contains(prompts[0], cursorPane) {
+		t.Fatalf("agent.prompt calls = %v", prompts)
+	}
+}
