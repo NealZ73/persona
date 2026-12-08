@@ -22,6 +22,7 @@ type discoveredSettingsHost struct {
 func (h *discoveredSettingsHost) SavedLauncher(context.Context) (string, bool) { return "", false }
 func (h *discoveredSettingsHost) SameMachine(a, b string) bool                 { return a == b }
 func (h *discoveredSettingsHost) Canonical(m string) string                    { return m }
+func (h *discoveredSettingsHost) DeviceLayer() DeviceLayer                     { return nil }
 func (h *discoveredSettingsHost) PhysicalDeviceLayer() DeviceLayer             { return nil }
 func (h *discoveredSettingsHost) HistoryTimeout() time.Duration                { return time.Second }
 func (h *discoveredSettingsHost) TaskViews(context.Context) []assistantwire.TaskView {
