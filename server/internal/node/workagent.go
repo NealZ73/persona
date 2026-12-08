@@ -511,6 +511,9 @@ func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launche
 		n.setAutoDegraded(id, true)
 	}
 	if prompt != "" {
+		if herdrName == cursorAgent {
+			n.waitCursorReady(ctx, pane) // its input box first (workagent_first.go)
+		}
 		// Typed once, then checked in the background until the agent is seen taking it (workagent_first.go, #11345).
 		if err := n.workAgentFirst(ctx, pane, id, herdrName, prompt); err != nil {
 			if _, ok := engineHistoryOf(ctx); ok && !maybeDelivered(err) {

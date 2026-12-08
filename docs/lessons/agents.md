@@ -2755,3 +2755,7 @@ Checked against cursor-agent 2026.12.04 and herdr 0.9.5 while linking Persona's 
 - **A guess by working directory alone is ambiguous**: one folder holds many conversations
   (`chats/<md5(cwd)>/<uuid>/meta.json`). The fallback link also needs a creation after Persona's start and the pane's
   terminal title equal to the conversation's title, and links none when two fit.
+- **herdr reports a new Cursor about a second after its process starts, still `unknown`, before its input box is
+  drawn.** A first message typed then (agent.prompt) stays in the box unsent, with or without `--trust` / `--force`,
+  and the first-message check cannot tell that draft from one the user is writing, so it gives up as a timeout. The
+  start waits until herdr calls Cursor idle (about 4 s) before typing (`waitCursorReady`, `workagent_first.go`).
