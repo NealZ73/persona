@@ -411,6 +411,8 @@ type Node struct {
 	cursor cursorState
 	// cursorPanes: which conversation each Cursor pane runs and its turn (cursor_pane.go)
 	cursorPanes cursorPanes
+	// cursorAsk: when each open Cursor approval card was first seen (cursorask.go)
+	cursorAsk cursorAsks
 
 	// usageRetried: when a conversation's message was last sent again after its transcript's usage was repaired
 	// (assistant_usage.go): once in a while at most. Under mu; nil until the first.
