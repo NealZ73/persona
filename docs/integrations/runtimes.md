@@ -667,7 +667,8 @@ the live pane uses `cursor-cli-<uuid>` directly (and excludes it from `sessions.
 - **Hooks.** The node keeps report-only entries in Cursor's user hooks file, `~/.cursor/hooks.json`
   (`server/internal/node/cursorhooks.go`): `<binary> hook --cursor <event>` for sessionStart, beforeSubmitPrompt,
   beforeShellExecution, beforeMCPExecution, postToolUse, stop and sessionEnd, each with a 5-second timeout. It writes
-  them at node start when Cursor is on the computer and before each Cursor start, merging with the person's entries
+  them asynchronously when Cursor is enabled for this computer (Cursor CLI history is switched on or a Cursor launcher
+  is configured) and Cursor is installed, or right before each Persona Cursor start, merging with the person's entries
   (kept as they are, in order; Persona's are told apart by their command). `cursor-hooks.off` in the node's directory
   keeps them out; `personad node cursor-hooks [status|install|uninstall]` manages them. The hook
   (`server/internal/nodeclient/cursorhook.go`) reports the conversation id, the transcript path once Cursor names it,
@@ -685,6 +686,10 @@ the live pane uses `cursor-cli-<uuid>` directly (and excludes it from `sessions.
   follow the transcript.
 - **Status** follows the reported turn (`docs/protocol/agent-states.md`, "Non-Claude herdr agents").
 - **Approvals** in a pane that is not in Allow all become permission cards (`docs/integrations/launchers.md`).
+- **Herdr restore.** When herdr restarts and restores a Persona-started Cursor pane, it relaunches `cursor-agent` with
+  the pane's launcher, model, `--trust` and mode flags, but `workAgentResume` (`server/internal/node/workagent.go`)
+  does not pass `--resume <uuid>`, so the restored pane starts a new conversation rather than resuming the previous
+  one (the prior conversation stays in Cursor's local history).
 
 #### Companion
 
