@@ -419,6 +419,9 @@ func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launche
 	if err := n.settleShell(ctx, pane); err != nil { // the fresh shell at rest first (shellsettle.go, #2570)
 		return nil, err
 	}
+	if kind == cursorAgent {
+		n.noteCursorLaunch(pane, cwd, time.Now()) // before the command: only what this Cursor reports counts (cursor_pane.go)
+	}
 	shells := n.startPaneShells(ctx, launch, created)
 	command := launcher
 	if kind == agyAgent {
@@ -754,7 +757,7 @@ type paneMessage struct {
 
 // workAgentCalls serves a hub call for a Cursor or agy session herdr runs. A message goes through herdr's
 // agent.prompt (never typed blind), and Persona interrupts by sending Esc through herdr. Agy reads the
-// verified pane conversation when available. A page for Cursor is a terminal notice. The pane's own calls
+// verified pane conversation when available, Cursor its linked one (cursor_pane.go). The pane's own calls
 // (keys, screen, close) fall through to the node.
 func (n *Node) workAgentCalls(ctx context.Context, method, id string, a host.Agent, params json.RawMessage, msg paneMessage) (any, error, bool) {
 	if a.Agent == agyAgent {
@@ -762,9 +765,14 @@ func (n *Node) workAgentCalls(ctx context.Context, method, id string, a host.Age
 			return res, err, true
 		}
 	}
+	if a.Agent == cursorAgent { // its linked conversation's transcript (cursor_pane.go)
+		if res, err, handled := n.cursorPaneCall(ctx, method, id, a, params); handled {
+			return res, err, true
+		}
+	}
 	switch method {
 	case "session.items":
-		notice := fmt.Sprintf("Persona 还不读 %s 的对话：手机上能发消息、看终端。", a.Agent)
+		notice := i18n.T(i18n.From(ctx), "node-cursor.pane_unread", i18n.Args{"agent": a.Agent})
 		return map[string]any{"items": []proto.Item{{ID: a.Agent + "#0", Seq: 1, Role: "system", Kind: "notice", Text: notice,
 			TS: time.Now().UTC()}}, "has_more": false, "history": a.Agent + "-pane:" + id, "to_seq": 1}, nil, true
 	case "session.item", "session.image", "session.visualization":

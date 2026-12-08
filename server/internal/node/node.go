@@ -409,6 +409,8 @@ type Node struct {
 	// cursor reads Cursor CLI's conversations under ~/.cursor once the manager turns it on (node.configure
 	// cursor_history, cursor_history.go); off by default.
 	cursor cursorState
+	// cursorPanes: which conversation each Cursor pane runs and its turn (cursor_pane.go)
+	cursorPanes cursorPanes
 
 	// usageRetried: when a conversation's message was last sent again after its transcript's usage was repaired
 	// (assistant_usage.go): once in a while at most. Under mu; nil until the first.

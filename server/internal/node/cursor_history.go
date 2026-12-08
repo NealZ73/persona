@@ -9,7 +9,9 @@ package node
 //
 // Rows use the companion's ids (cursor-cli-<uuid>), so while the companion runs its runtime rows win: the live list
 // skips ids already seen, sessions.history skips ids a runtime answered, and calls go to the runtime that lists the
-// session before they reach this reader. The rows are read-only: no send, no terminal, no modes.
+// session before they reach this reader. The rows are read-only: no send, no terminal, no modes. A conversation a live
+// Cursor pane runs is read through the pane's row instead (cursor_pane.go), switch or no switch, and its row here is
+// left out. Rows updated in the last cursorIdleWindow read as idle, as Codex desktop threads do; older ones offline.
 
 import (
 	"bytes"
@@ -45,6 +47,10 @@ const (
 	cursorTitleHead     = 32 << 10         // the head read for a title when meta.json has none
 	cursorTranscriptMax = 16 << 20         // a larger transcript is listed but not read
 	cursorSnapshotsMax  = 12               // parsed transcripts kept
+	cursorIdleWindow    = 72 * time.Hour   // a row updated within it reads as idle, as codexDesktopRecent
+	// cursorHistoryGen names the projection: v2 has tool_use items (as the companion's prompt-v4), so the apps reload
+	// pages read before.
+	cursorHistoryGen = "cursor-v2"
 )
 
 // cursorWatchEvery is how often a watched Cursor transcript is read for new records (a var for tests).
@@ -133,8 +139,10 @@ func (n *Node) setCursorHistory(on bool) {
 		c.smu.Unlock()
 		c.wmu.Lock()
 		for id, w := range c.watches {
-			w.cancel()
-			delete(c.watches, id)
+			if strings.HasPrefix(id, cursorIDPrefix) { // a pane's watch is the pane's (cursor_pane.go)
+				w.cancel()
+				delete(c.watches, id)
+			}
 		}
 		c.wmu.Unlock()
 	}
@@ -339,20 +347,58 @@ func parseCursorRecord(line []byte) (cursorRecord, bool) {
 
 // texts are the record's non-blank text parts.
 func (r cursorRecord) texts() []string {
-	var parts []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	}
-	if json.Unmarshal(r.Message.Content, &parts) != nil {
-		return nil
-	}
 	var out []string
-	for _, p := range parts {
-		if p.Type == "text" && strings.TrimSpace(p.Text) != "" {
+	for _, p := range r.parts() {
+		if p.Type == "text" {
 			out = append(out, p.Text)
 		}
 	}
 	return out
+}
+
+// cursorPart is one part of a record the reader shows: a non-blank text, or an assistant's tool call.
+type cursorPart struct {
+	Type  string          `json:"type"`
+	Text  string          `json:"text"`
+	Name  string          `json:"name"`
+	Input json.RawMessage `json:"input"`
+}
+
+// parts are the record's shown parts in order: non-blank texts and, in an assistant's record, tool_use calls with a
+// name (as the companion's prompt-v4 projection, integrations/cursor-cli/store.mjs).
+func (r cursorRecord) parts() []cursorPart {
+	var all []cursorPart
+	if json.Unmarshal(r.Message.Content, &all) != nil {
+		return nil
+	}
+	out := all[:0]
+	for _, p := range all {
+		switch {
+		case p.Type == "text" && strings.TrimSpace(p.Text) != "":
+			out = append(out, p)
+		case p.Type == "tool_use" && r.Role == "assistant" && p.Name != "":
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// cursorAppTools are the tool names the apps know under another spelling (runtime-sdk's appToolName). Cursor's own
+// names (Shell, Read, Glob…) pass as they are, as in the companion.
+var cursorAppTools = map[string]string{"bash": "Bash", "read": "Read", "write": "Write", "edit": "Edit",
+	"multi_edit": "MultiEdit", "grep": "Grep", "glob": "Glob", "ls": "LS", "web_fetch": "WebFetch",
+	"web_search": "WebSearch", "todo_write": "TodoWrite"}
+
+func cursorToolName(name string) string { return cmpOr(cursorAppTools[name], name) }
+
+// cursorToolInput is a tool call's arguments as the item carries them: an object, clipped to the wire limit; nil
+// for anything else.
+func cursorToolInput(raw json.RawMessage) json.RawMessage {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '{' || !json.Valid(raw) {
+		return nil
+	}
+	return transcript.ClipToolInput(raw)
 }
 
 var (
@@ -454,7 +500,7 @@ func readCursorSnapshot(id, path string, prev *cursorSnapshot) (*cursorSnapshot,
 	} else {
 		first := data[:bytes.IndexByte(data, '\n')+1]
 		sum := sha256.Sum256(first)
-		base := sha256.Sum256([]byte("cursor-v1:" + id + ":" + hex.EncodeToString(sum[:])))
+		base := sha256.Sum256([]byte(cursorHistoryGen + ":" + id + ":" + hex.EncodeToString(sum[:])))
 		s.history = "cursor-" + hex.EncodeToString(base[:])[:24]
 		if prev != nil {
 			s.history += "-" + hex.EncodeToString(s.digest[:])[:12]
@@ -469,9 +515,10 @@ func readCursorSnapshot(id, path string, prev *cursorSnapshot) (*cursorSnapshot,
 		if !ok || (rec.Role != "user" && rec.Role != "assistant") {
 			continue
 		}
-		for i, text := range rec.texts() {
+		for i, part := range rec.parts() {
+			text := part.Text
 			var envelope time.Time
-			if rec.Role == "user" {
+			if rec.Role == "user" && part.Type == "text" {
 				text, envelope = cursorPrompt(text)
 			}
 			ts := fallback
@@ -482,8 +529,11 @@ func readCursorSnapshot(id, path string, prev *cursorSnapshot) (*cursorSnapshot,
 					break
 				}
 			}
-			s.items = append(s.items, proto.Item{ID: fmt.Sprintf("%d#%d", s.toSeq, i), Seq: s.toSeq, TS: ts,
-				Role: rec.Role, Kind: "text", Text: text})
+			it := proto.Item{ID: fmt.Sprintf("%d#%d", s.toSeq, i), Seq: s.toSeq, TS: ts, Role: rec.Role, Kind: "text", Text: text}
+			if part.Type == "tool_use" {
+				it.Kind, it.Text, it.ToolName, it.ToolInput = "tool_use", "", cursorToolName(part.Name), cursorToolInput(part.Input)
+			}
+			s.items = append(s.items, it)
 		}
 	}
 	return s, nil
@@ -495,11 +545,18 @@ func (n *Node) cursorSnapshot(id string) (*cursorSnapshot, error) {
 	if !ok {
 		return nil, &rpc.Error{Code: codeNotFound, Message: "Cursor CLI session not found"}
 	}
+	return n.cursorSnapshotAt(id, ch.ID, ch.Path)
+}
+
+// cursorSnapshotAt reads the transcript at path of conversation native (cursor-cli-<uuid>), cached under key: the
+// conversation's own id, or the id of the pane row that runs it (cursor_pane.go).
+func (n *Node) cursorSnapshotAt(key, native, path string) (*cursorSnapshot, error) {
+	id := key
 	c := &n.cursor
 	c.smu.Lock()
 	prev := c.snaps[id]
 	c.smu.Unlock()
-	s, err := readCursorSnapshot(id, ch.Path, prev)
+	s, err := readCursorSnapshot(native, path, prev)
 	if err != nil {
 		return nil, err
 	}
@@ -525,10 +582,19 @@ func (n *Node) cursorSnapshot(id string) (*cursorSnapshot, error) {
 	return s, nil
 }
 
-// cursorRow is the conversation's read-only row.
+// cursorRow is the conversation's read-only row: idle when it was updated within cursorIdleWindow (as a recent Codex
+// desktop thread, so the apps' running list shows it), offline before.
 func cursorRow(ch cursorChat) proto.Session {
+	return cursorRowAt(ch, time.Now())
+}
+
+func cursorRowAt(ch cursorChat, now time.Time) proto.Session {
+	status := proto.StatusOffline
+	if now.Sub(ch.Modified) < cursorIdleWindow {
+		status = proto.StatusIdle
+	}
 	return proto.Session{
-		SessionID: ch.ID, Agent: cursorAgent, Status: proto.StatusOffline,
+		SessionID: ch.ID, Agent: cursorAgent, Status: status,
 		Title: ch.Title, Cwd: ch.Cwd, UpdatedAt: ch.Modified, Rev: ch.Modified.UnixMilli(),
 		Capabilities: &proto.SessionCapabilities{Read: true},
 	}
@@ -558,9 +624,10 @@ func (n *Node) cursorHistory(q sessionhistory.Query, ownedOnly bool, runtimeIDs 
 		return nil
 	}
 	keep := n.keptSessions()
+	linked := n.cursorPanes.linkedIDs()
 	var out []sessionhistory.Item[sessionhistory.Row]
 	for _, ch := range n.cursorChats() {
-		if runtimeIDs[ch.ID] || !q.In(ch.Modified) || !n.sessionScopeAllows(ch.Cwd) || n.restBlocked(ch.ID, ch.Cwd, keep) {
+		if runtimeIDs[ch.ID] || linked[ch.ID] || !q.In(ch.Modified) || !n.sessionScopeAllows(ch.Cwd) || n.restBlocked(ch.ID, ch.Cwd, keep) {
 			continue
 		}
 		var r sessionhistory.Row
@@ -603,6 +670,11 @@ func (n *Node) cursorItems(id string, raw json.RawMessage) (map[string]any, erro
 	if err != nil {
 		return nil, err
 	}
+	return cursorItemsOf(s, raw), nil
+}
+
+// cursorItemsOf is one session.items page of a read transcript.
+func cursorItemsOf(s *cursorSnapshot, raw json.RawMessage) map[string]any {
 	var p cursorItemsParams
 	_ = json.Unmarshal(raw, &p)
 	if p.ThroughSeq > 0 {
@@ -612,28 +684,44 @@ func (n *Node) cursorItems(id string, raw json.RawMessage) (map[string]any, erro
 				page = append(page, it)
 			}
 		}
-		return map[string]any{"items": page, "more": false, "history": s.history, "to_seq": min(p.ThroughSeq, s.toSeq)}, nil
+		return map[string]any{"items": page, "more": false, "history": s.history, "to_seq": min(p.ThroughSeq, s.toSeq)}
 	}
 	page := diskItemsPage(s.items, s.toSeq, s.history, raw)
 	if items, _ := page["items"].([]proto.Item); items == nil {
 		page["items"] = []proto.Item{}
 	}
-	return page, nil
+	return page
 }
 
 // cursorOfflineCalls answers the calls about a stored Cursor CLI conversation: its pages, items, info and watch.
 // Everything that would drive the conversation is refused: it is read-only here.
 func (n *Node) cursorOfflineCalls(ctx context.Context, method, id string, params json.RawMessage) (any, error) {
+	snap := func() (*cursorSnapshot, error) { return n.cursorSnapshot(id) }
+	info := func() map[string]any {
+		ch, _ := n.cursorChat(id)
+		return map[string]any{"session_id": id, "agent": cursorAgent, "cwd": ch.Cwd, "transcript_path": "",
+			"context_tokens": 0, "output_tokens": 0, "compactions": 0, "turns": 0, "usage_unknown": true}
+	}
+	if res, err, handled := n.cursorReadCalls(ctx, method, id, params, snap, info, true); handled {
+		return res, err
+	}
+	return nil, errRuntimeUnsupported(cursorLabel, "这个操作（只读）")
+}
+
+// cursorReadCalls answers the reading calls about a Cursor conversation whose transcript snap reads: pages, items,
+// info and the watch (stopWhenGone: the watch ends when snap no longer finds it). handled false for any other method.
+func (n *Node) cursorReadCalls(ctx context.Context, method, id string, params json.RawMessage,
+	snap func() (*cursorSnapshot, error), info func() map[string]any, stopWhenGone bool) (any, error, bool) {
 	read := func(q any) (json.RawMessage, error) {
 		b, err := json.Marshal(q)
 		if err != nil {
 			return nil, err
 		}
-		res, err := n.cursorItems(id, b)
+		s, err := snap()
 		if err != nil {
 			return nil, err
 		}
-		return json.Marshal(res)
+		return json.Marshal(cursorItemsOf(s, b))
 	}
 	var p cursorItemsParams
 	_ = json.Unmarshal(params, &p)
@@ -641,47 +729,58 @@ func (n *Node) cursorOfflineCalls(ctx context.Context, method, id string, params
 	case "session.items":
 		if p.UserInputs {
 			if p.Highlights {
-				return n.runtimeUserInputsWithHighlights(ctx, id, p.BeforeSeq, p.MetaOnly, p.PendingToolUseIDs, p.StarredItemIDs, read)
+				res, err := n.runtimeUserInputsWithHighlights(ctx, id, p.BeforeSeq, p.MetaOnly, p.PendingToolUseIDs, p.StarredItemIDs, read)
+				return res, err, true
 			}
-			return n.runtimeUserInputs(ctx, id, p.BeforeSeq, p.MetaOnly, read)
+			res, err := n.runtimeUserInputs(ctx, id, p.BeforeSeq, p.MetaOnly, read)
+			return res, err, true
 		}
-		return n.cursorItems(id, params)
-	case proto.MethodSessionInputPreviews, proto.MethodSessionItemsWindow:
-		return serveSessionNavigation(ctx, runtimeNavigation{node: n, read: read}, method, params)
-	case "session.item":
-		s, err := n.cursorSnapshot(id)
+		s, err := snap()
 		if err != nil {
-			return nil, err
+			return nil, err, true
+		}
+		return cursorItemsOf(s, params), nil, true
+	case proto.MethodSessionInputPreviews, proto.MethodSessionItemsWindow:
+		res, err := serveSessionNavigation(ctx, runtimeNavigation{node: n, read: read}, method, params)
+		return res, err, true
+	case "session.item":
+		s, err := snap()
+		if err != nil {
+			return nil, err, true
 		}
 		want := cmpOr(p.ItemID, p.ID)
 		for _, it := range s.items {
 			if it.ID == want {
-				return it, nil
+				return it, nil, true
 			}
 		}
-		return nil, &rpc.Error{Code: codeNotFound, Message: "no item"}
+		return nil, &rpc.Error{Code: codeNotFound, Message: "no item"}, true
 	case "session.image", "session.visualization":
-		return nil, &rpc.Error{Code: codeNotFound, Message: "no item"}
+		return nil, &rpc.Error{Code: codeNotFound, Message: "no item"}, true
 	case "session.info":
-		ch, _ := n.cursorChat(id)
-		return map[string]any{"session_id": id, "agent": cursorAgent, "cwd": ch.Cwd, "transcript_path": "",
-			"context_tokens": 0, "output_tokens": 0, "compactions": 0, "turns": 0, "usage_unknown": true}, nil
+		return info(), nil, true
 	case "session.watch":
-		n.cursorWatch(rpc.ConnContext(ctx), id)
-		return okResult(nil), nil
+		n.cursorWatchWith(rpc.ConnContext(ctx), id, snap, stopWhenGone)
+		return okResult(nil), nil, true
 	case "session.unwatch":
 		n.cursorUnwatch(id)
-		return okResult(nil), nil
+		return okResult(nil), nil, true
 	case "session.seen":
-		return okResult(nil), nil
+		return okResult(nil), nil, true
 	}
-	return nil, errRuntimeUnsupported(cursorLabel, "这个操作（只读）")
+	return nil, nil, false
 }
 
 // cursorWatch follows the transcript for as long as the hub connection (parent) lasts or until session.unwatch:
 // committed records are pushed as session.items continuing the last read range; a rewrite pushes the new history
 // with no items, so the apps fetch the replacement.
 func (n *Node) cursorWatch(parent context.Context, id string) {
+	n.cursorWatchWith(parent, id, func() (*cursorSnapshot, error) { return n.cursorSnapshot(id) }, true)
+}
+
+// cursorWatchWith is cursorWatch over any reader of the transcript: a pane's link can change (a /new in the pane) or
+// come later (stopWhenGone false), and each change of transcript is pushed as a new history.
+func (n *Node) cursorWatchWith(parent context.Context, id string, snap func() (*cursorSnapshot, error), stopWhenGone bool) {
 	c := &n.cursor
 	c.wmu.Lock()
 	if c.watches == nil {
@@ -694,7 +793,7 @@ func (n *Node) cursorWatch(parent context.Context, id string) {
 	handle := &cursorWatchHandle{cancel: cancel}
 	c.watches[id] = handle
 	c.wmu.Unlock()
-	before, _ := n.cursorSnapshot(id)
+	before, _ := snap()
 	go func() {
 		defer func() {
 			c.wmu.Lock()
@@ -712,14 +811,14 @@ func (n *Node) cursorWatch(parent context.Context, id string) {
 				return
 			case <-t.C:
 			}
-			now, err := n.cursorSnapshot(id)
+			now, err := snap()
 			if err != nil {
-				if rpcCode(err) == codeNotFound {
+				if rpcCode(err) == codeNotFound && stopWhenGone {
 					return
 				}
 				continue
 			}
-			if before != nil && now != before {
+			if now != before {
 				n.pushCursorItems(id, before, now)
 			}
 			before = now
@@ -739,10 +838,10 @@ func (n *Node) cursorUnwatch(id string) {
 
 // pushCursorItems sends what changed between two reads of a watched transcript.
 func (n *Node) pushCursorItems(id string, before, now *cursorSnapshot) {
-	if n.peer == nil || now.toSeq == before.toSeq && now.history == before.history {
+	if n.peer == nil || before != nil && now.toSeq == before.toSeq && now.history == before.history {
 		return
 	}
-	if now.history != before.history {
+	if before == nil || now.history != before.history {
 		_ = n.peer.NotifyBulk(context.Background(), "session.items",
 			withSpan(map[string]any{"session_id": id, "items": []proto.Item{}}, transcript.Span{History: now.history, To: now.toSeq}, false))
 		return

@@ -126,6 +126,8 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 		resp = n.agyHookKind(req)
 	case nodeclient.CodexBoundaryKind:
 		resp = n.handleCodexBoundaryHook(ctx, sent)
+	case nodeclient.CursorHookKind: // a Cursor CLI hook's report of the pane's conversation and turn (cursor_pane.go)
+		resp = n.cursorHookKind(req)
 	case nodeclient.CodexHookKind:
 		resp = map[string]any{"ok": n.handleCodexHook(req)}
 	case "hook.decided": // another PermissionRequest hook answered a call (hookdecided.go)

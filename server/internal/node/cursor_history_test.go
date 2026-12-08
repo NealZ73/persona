@@ -123,7 +123,7 @@ func TestCursorHistoryListsCLIConversations(t *testing.T) {
 		t.Fatalf("row id is the companion's: %+v", rows)
 	}
 	st, _ := os.Stat(cli)
-	if r.Agent != cursorAgent || r.Title != "Project Review" || r.Cwd != "/src/app" || r.Status != proto.StatusOffline ||
+	if r.Agent != cursorAgent || r.Title != "Project Review" || r.Cwd != "/src/app" || r.Status != proto.StatusIdle ||
 		!r.UpdatedAt.Equal(st.ModTime()) || r.Capabilities == nil || !r.Capabilities.Read || r.Capabilities.Send {
 		t.Fatalf("row: %+v caps %+v", r, r.Capabilities)
 	}
