@@ -595,3 +595,93 @@ func TestCursorPanePersonaStartSurvivesRestartLink(t *testing.T) {
 		t.Fatalf("Persona-started pane %q lost StartedByPersona across a node restart", want)
 	}
 }
+
+// Turning Cursor CLI history off stops watches of read-only stored conversations, but keeps watches of live
+// linked Cursor panes running even though linked panes also use cursor-cli-<uuid> session ids.
+func TestCursorHistoryOffKeepsLinkedPaneWatch(t *testing.T) {
+	n, hub := runtimeNode(t)
+	t.Setenv("PERSONA_CURSOR_HOME", "")
+	root := filepath.Join(n.home, ".cursor")
+	panePath := writeCursorPaneChat(t, root, cursorPaneCwd, cursorPaneConv, "Live Pane", time.Now(),
+		cursorLine("user", "<user_query>\nhi\n</user_query>"), cursorLine("assistant", "pane initial"))
+	storedPath := writeCursorPaneChat(t, root, cursorPaneCwd, cursorPaneOther, "Stored Chat", time.Now(),
+		cursorLine("user", "<user_query>\nold\n</user_query>"), cursorLine("assistant", "stored initial"))
+
+	n.setCursorHistory(true)
+	_, a := cursorPaneAgent(proto.StatusIdle, "Live Pane")
+	cursorHook(t, n, cursorPane, "sessionStart", cursorPaneConv, nil)
+	n.setAgents([]host.Agent{a})
+
+	paneID := cursorIDPrefix + cursorPaneConv
+	storedID := cursorIDPrefix + cursorPaneOther
+	if _, ok := n.agent(paneID); !ok {
+		t.Fatalf("linked pane not registered under %q", paneID)
+	}
+
+	old := cursorWatchEvery
+	cursorWatchEvery = 20 * time.Millisecond
+	t.Cleanup(func() { cursorWatchEvery = old })
+
+	if err := hub.nodePeer.Call(t.Context(), "session.watch", map[string]any{"session_id": paneID}, nil); err != nil {
+		t.Fatalf("watch pane: %v", err)
+	}
+	if err := hub.nodePeer.Call(t.Context(), "session.watch", map[string]any{"session_id": storedID}, nil); err != nil {
+		t.Fatalf("watch stored: %v", err)
+	}
+
+	n.cursor.wmu.Lock()
+	pw, pok := n.cursor.watches[paneID]
+	sw, sok := n.cursor.watches[storedID]
+	paneStored := pok && pw.stored
+	storedFlag := sok && sw.stored
+	n.cursor.wmu.Unlock()
+	if !pok || paneStored {
+		t.Fatalf("pane watch = (%v, stored=%v), want (true, stored=false)", pok, paneStored)
+	}
+	if !sok || !storedFlag {
+		t.Fatalf("stored watch = (%v, stored=%v), want (true, stored=true)", sok, storedFlag)
+	}
+
+	n.setCursorHistory(false)
+
+	n.cursor.wmu.Lock()
+	_, paneStillWatched := n.cursor.watches[paneID]
+	_, storedStillWatched := n.cursor.watches[storedID]
+	n.cursor.wmu.Unlock()
+	if !paneStillWatched {
+		t.Fatalf("setCursorHistory(false) cancelled linked pane watch %q", paneID)
+	}
+	if storedStillWatched {
+		t.Fatalf("setCursorHistory(false) kept stored history watch %q", storedID)
+	}
+
+	appendLine := func(path, text string) {
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = f.WriteString(cursorLine("assistant", text) + "\n")
+		_ = f.Close()
+	}
+	appendLine(storedPath, "stored after history off")
+	appendLine(panePath, "pane after history off")
+
+	waitFor(t, "pane watch still pushes", func() bool {
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		for _, p := range hub.items {
+			if strings.Contains(string(p), "pane after history off") {
+				return true
+			}
+		}
+		return false
+	})
+
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	for _, p := range hub.items {
+		if strings.Contains(string(p), "stored after history off") {
+			t.Fatalf("stopped stored watch still pushed: %s", p)
+		}
+	}
+}

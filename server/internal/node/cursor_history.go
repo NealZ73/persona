@@ -121,10 +121,15 @@ type cursorState struct {
 }
 
 // cursorWatchHandle is one watch's stop; a newer watch of the same session replaces it.
-type cursorWatchHandle struct{ cancel context.CancelFunc }
+// stored distinguishes a read-only stored-history watch from a live Cursor pane watch (which also uses a
+// cursor-cli-<uuid> session id once linked, cursor_pane.go).
+type cursorWatchHandle struct {
+	cancel context.CancelFunc
+	stored bool
+}
 
 // setCursorHistory turns the reader on or off (node.configure cursor_history). Off forgets what was read and stops
-// the watches; a change re-lists the sessions.
+// stored-history watches (leaving live Cursor pane watches running); a change re-lists the sessions.
 func (n *Node) setCursorHistory(on bool) {
 	c := &n.cursor
 	if c.on.Swap(on) == on {
@@ -139,7 +144,7 @@ func (n *Node) setCursorHistory(on bool) {
 		c.smu.Unlock()
 		c.wmu.Lock()
 		for id, w := range c.watches {
-			if strings.HasPrefix(id, cursorIDPrefix) { // a pane's watch is the pane's (cursor_pane.go)
+			if w.stored { // a pane's watch is the pane's, even when its session id is cursor-cli-<uuid> (cursor_pane.go)
 				w.cancel()
 				delete(c.watches, id)
 			}
@@ -714,9 +719,10 @@ func (n *Node) cursorOfflineCalls(ctx context.Context, method, id string, params
 }
 
 // cursorReadCalls answers the reading calls about a Cursor conversation whose transcript snap reads: pages, items,
-// info and the watch (stopWhenGone: the watch ends when snap no longer finds it). handled false for any other method.
+// info and the watch (stored: true for a read-only stored-history watch, which stops when snap no longer finds the
+// transcript or when cursor_history turns off; false for a live Cursor pane watch). handled false for any other method.
 func (n *Node) cursorReadCalls(ctx context.Context, method, id string, params json.RawMessage,
-	snap func() (*cursorSnapshot, error), info func() map[string]any, stopWhenGone bool) (any, error, bool) {
+	snap func() (*cursorSnapshot, error), info func() map[string]any, stored bool) (any, error, bool) {
 	read := func(q any) (json.RawMessage, error) {
 		b, err := json.Marshal(q)
 		if err != nil {
@@ -765,7 +771,7 @@ func (n *Node) cursorReadCalls(ctx context.Context, method, id string, params js
 	case "session.info":
 		return info(), nil, true
 	case "session.watch":
-		n.cursorWatchWith(rpc.ConnContext(ctx), id, snap, stopWhenGone)
+		n.cursorWatchWith(rpc.ConnContext(ctx), id, snap, stored)
 		return okResult(nil), nil, true
 	case "session.unwatch":
 		n.cursorUnwatch(id)
@@ -784,8 +790,8 @@ func (n *Node) cursorWatch(parent context.Context, id string) {
 }
 
 // cursorWatchWith is cursorWatch over any reader of the transcript: a pane's link can change (a /new in the pane) or
-// come later (stopWhenGone false), and each change of transcript is pushed as a new history.
-func (n *Node) cursorWatchWith(parent context.Context, id string, snap func() (*cursorSnapshot, error), stopWhenGone bool) {
+// come later (stored false), and each change of transcript is pushed as a new history.
+func (n *Node) cursorWatchWith(parent context.Context, id string, snap func() (*cursorSnapshot, error), stored bool) {
 	c := &n.cursor
 	c.wmu.Lock()
 	if c.watches == nil {
@@ -795,7 +801,7 @@ func (n *Node) cursorWatchWith(parent context.Context, id string, snap func() (*
 		w.cancel()
 	}
 	ctx, cancel := context.WithCancel(parent)
-	handle := &cursorWatchHandle{cancel: cancel}
+	handle := &cursorWatchHandle{cancel: cancel, stored: stored}
 	c.watches[id] = handle
 	c.wmu.Unlock()
 	before, _ := snap()
@@ -818,7 +824,7 @@ func (n *Node) cursorWatchWith(parent context.Context, id string, snap func() (*
 			}
 			now, err := snap()
 			if err != nil {
-				if rpcCode(err) == codeNotFound && stopWhenGone {
+				if rpcCode(err) == codeNotFound && stored {
 					return
 				}
 				continue
