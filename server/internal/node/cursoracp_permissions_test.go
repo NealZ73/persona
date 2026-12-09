@@ -417,10 +417,10 @@ func TestCursorACPRealLivePermissionsReadOnlyAndAlwaysAllow(t *testing.T) {
 		t.Cleanup(func() { _ = os.RemoveAll(filepath.Join(cursorACPSessionsRoot(home), uuid)) })
 	}
 
-	waitDone := func(marker string) {
+	waitDoneFor := func(targetSID, marker string) {
 		deadline := time.Now().Add(90 * time.Second)
 		for time.Now().Before(deadline) {
-			raw, err := nodeCall(t, n, "session.items", map[string]any{"session_id": sid, "limit": 100})
+			raw, err := nodeCall(t, n, "session.items", map[string]any{"session_id": targetSID, "limit": 100})
 			if err == nil {
 				var page struct {
 					Items []proto.Item `json:"items"`
@@ -443,9 +443,10 @@ func TestCursorACPRealLivePermissionsReadOnlyAndAlwaysAllow(t *testing.T) {
 			}
 			time.Sleep(400 * time.Millisecond)
 		}
-		raw, _ := nodeCall(t, n, "session.items", map[string]any{"session_id": sid, "limit": 100})
-		t.Fatalf("timed out waiting for assistant %q: %s", marker, string(raw))
+		raw, _ := nodeCall(t, n, "session.items", map[string]any{"session_id": targetSID, "limit": 100})
+		t.Fatalf("timed out waiting for assistant %q in %s: %s", marker, targetSID, string(raw))
 	}
+	waitDone := func(marker string) { waitDoneFor(sid, marker) }
 
 	waitDone("READONLY_DONE")
 	cardMu.Lock()
@@ -468,13 +469,15 @@ func TestCursorACPRealLivePermissionsReadOnlyAndAlwaysAllow(t *testing.T) {
 	cardMu.Lock()
 	cardsAfterFirst := len(userCards)
 	firstKeys := []string(nil)
+	firstLabel := ""
 	if len(userCards) > 0 {
 		firstKeys = slices.Clone(userCards[0].AlwaysKeys)
+		firstLabel = userCards[0].AlwaysLabel
 	}
 	cardMu.Unlock()
-	t.Logf("Phase 2a (first non-readonly bash): userCards=%d keys=%v", cardsAfterFirst, firstKeys)
-	if cardsAfterFirst != 1 || !slices.Equal(firstKeys, []string{"tool:Bash"}) {
-		t.Fatalf("Phase 2a: userCards=%d keys=%v, want 1 / [tool:Bash]", cardsAfterFirst, firstKeys)
+	t.Logf("Phase 2a (first non-readonly bash): userCards=%d keys=%v label=%q", cardsAfterFirst, firstKeys, firstLabel)
+	if cardsAfterFirst != 1 || !slices.Equal(firstKeys, []string{"tool:Bash"}) || firstLabel == "" {
+		t.Fatalf("Phase 2a: userCards=%d keys=%v label=%q, want 1 / [tool:Bash] / non-empty label", cardsAfterFirst, firstKeys, firstLabel)
 	}
 
 	if _, err := liveCall("session.send", map[string]any{
@@ -519,6 +522,63 @@ func TestCursorACPRealLivePermissionsReadOnlyAndAlwaysAllow(t *testing.T) {
 	}
 	if bashCount < 2 {
 		t.Fatalf("expected >=2 Bash tool_use items in live session.items, got %d", bashCount)
+	}
+
+	// Phase 3: Brand-new session WITHOUT permission_mode defaults to bypassPermissions,
+	// runs a non-read-only command with 0 user cards (underlying allow-once only, no cli-config.json edit).
+	cardMu.Lock()
+	cardsBeforeBypass := len(userCards)
+	cardMu.Unlock()
+	rawBypassStart, err := liveCall("session.start", map[string]any{
+		"cwd":      workDir,
+		"launcher": "cursor",
+		"model":    "composer-2.5-fast",
+		"prompt":   `Run the shell command: python3 -c "print('BYPASS_' + 'LIVE_93')" and include its stdout in your reply.`,
+	})
+	if err != nil {
+		t.Fatalf("live bypass session.start: %v", err)
+	}
+	var bypassStartRes struct {
+		Session proto.Session `json:"session"`
+	}
+	if err := json.Unmarshal(rawBypassStart, &bypassStartRes); err != nil || bypassStartRes.Session.SessionID == "" {
+		t.Fatalf("bad bypass start response: %s (%v)", string(rawBypassStart), err)
+	}
+	bypassSID := bypassStartRes.Session.SessionID
+	if uuid, ok := cursorACPUUIDFromID(bypassSID); ok {
+		t.Cleanup(func() { _ = os.RemoveAll(filepath.Join(cursorACPSessionsRoot(home), uuid)) })
+	}
+	if bypassStartRes.Session.PermissionMode != proto.ModeBypass {
+		t.Fatalf("Phase 3 default permission_mode = %q, want %q", bypassStartRes.Session.PermissionMode, proto.ModeBypass)
+	}
+	waitDoneFor(bypassSID, "BYPASS_LIVE_93")
+	cardMu.Lock()
+	cardsAfterBypass := len(userCards)
+	cardMu.Unlock()
+	t.Logf("Phase 3 (default bypassPermissions): mode=%q newUserCards=%d", bypassStartRes.Session.PermissionMode, cardsAfterBypass-cardsBeforeBypass)
+	if cardsAfterBypass != cardsBeforeBypass {
+		t.Fatalf("Phase 3 bypassPermissions raised %d user cards, want 0", cardsAfterBypass-cardsBeforeBypass)
+	}
+
+	// Phase 4: Resuming the existing "default" session without permission_mode preserves "default"
+	// even though the launcher's default permission mode is bypassPermissions.
+	rawResume, err := liveCall("session.start", map[string]any{
+		"cwd":               workDir,
+		"launcher":          "cursor",
+		"resume_session_id": sid,
+	})
+	if err != nil {
+		t.Fatalf("live resume session.start: %v", err)
+	}
+	var resumeRes struct {
+		Session proto.Session `json:"session"`
+	}
+	if err := json.Unmarshal(rawResume, &resumeRes); err != nil {
+		t.Fatalf("bad resume response: %s (%v)", string(rawResume), err)
+	}
+	t.Logf("Phase 4 (resume existing default session): session=%s mode=%q", resumeRes.Session.SessionID, resumeRes.Session.PermissionMode)
+	if resumeRes.Session.SessionID != sid || resumeRes.Session.PermissionMode != proto.ModeDefault {
+		t.Fatalf("Phase 4 resume = (%q, %q), want (%q, %q)", resumeRes.Session.SessionID, resumeRes.Session.PermissionMode, sid, proto.ModeDefault)
 	}
 
 	// Verify ~/.cursor/cli-config.json permissions remained untouched.
