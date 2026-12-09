@@ -45,10 +45,29 @@ var cursorACPPermissionModes = proto.PermissionModeSetOf(
 
 // cursorACPBridgeState is the RuntimeHost-owned lifecycle wrapper for the built-in Cursor ACP bridge.
 type cursorACPBridgeState struct {
-	mu       sync.Mutex
-	cancel   context.CancelFunc
-	done     chan struct{}
-	instance string
+	mu          sync.Mutex
+	cancel      context.CancelFunc
+	done        chan struct{}
+	instance    string
+	defaultMode string
+	active      *cursorACPBridge
+}
+
+func (rh *RuntimeHost) setCursorACPDefaultMode(mode string) {
+	mode = strings.TrimSpace(mode)
+	if mode != "" {
+		mode = normalizeCursorACPMode(mode)
+	}
+	if !cursorACPPermissionModes.Has(mode) {
+		mode = proto.ModeBypass
+	}
+	rh.cursorACP.mu.Lock()
+	rh.cursorACP.defaultMode = mode
+	active := rh.cursorACP.active
+	rh.cursorACP.mu.Unlock()
+	if active != nil {
+		active.setDefaultMode(mode)
+	}
 }
 
 func (rh *RuntimeHost) setCursorACPBridge(on bool) {
@@ -124,12 +143,23 @@ func (rh *RuntimeHost) runCursorACPBridge(ctx context.Context) error {
 	}
 	b := newCursorACPBridge(home, bridgeEnd, logf)
 	rh.cursorACP.mu.Lock()
+	defMode := rh.cursorACP.defaultMode
+	if defMode == "" {
+		if n := rh.current(); n != nil {
+			defMode = n.cursorDefaultPermissionMode()
+		}
+	}
+	if defMode != "" {
+		b.setDefaultMode(defMode)
+	}
 	rh.cursorACP.instance = b.instance
+	rh.cursorACP.active = b
 	rh.cursorACP.mu.Unlock()
 	defer func() {
 		rh.cursorACP.mu.Lock()
 		if rh.cursorACP.instance == b.instance {
 			rh.cursorACP.instance = ""
+			rh.cursorACP.active = nil
 		}
 		rh.cursorACP.mu.Unlock()
 	}()
@@ -148,12 +178,13 @@ type cursorACPBridge struct {
 	nextCardSeq atomic.Int64
 	wake        chan struct{}
 
-	mu       sync.Mutex
-	ctx      context.Context
-	sessions map[string]*cursorACPSession // by Persona session ID (cursor-cli-<uuid>)
-	kept     map[string]bool
-	hubUp    bool
-	pushed   string
+	mu          sync.Mutex
+	ctx         context.Context
+	defaultMode string // default permission mode for new sessions when no explicit permission_mode is passed
+	sessions    map[string]*cursorACPSession // by Persona session ID (cursor-cli-<uuid>)
+	kept        map[string]bool
+	hubUp       bool
+	pushed      string
 }
 
 type cursorACPQueuedPrompt struct {
@@ -224,14 +255,38 @@ func newCursorACPBridge(home string, conn io.ReadWriteCloser, logf func(string, 
 		logf = func(string, ...any) {}
 	}
 	return &cursorACPBridge{
-		home:     home,
-		conn:     conn,
-		logf:     logf,
-		instance: newUUID(),
-		wake:     make(chan struct{}, 1),
-		sessions: make(map[string]*cursorACPSession),
-		kept:     make(map[string]bool),
+		home:        home,
+		conn:        conn,
+		logf:        logf,
+		instance:    newUUID(),
+		wake:        make(chan struct{}, 1),
+		defaultMode: proto.ModeBypass,
+		sessions:    make(map[string]*cursorACPSession),
+		kept:        make(map[string]bool),
 	}
+}
+
+func (b *cursorACPBridge) setDefaultMode(mode string) {
+	mode = strings.TrimSpace(mode)
+	if mode != "" {
+		mode = normalizeCursorACPMode(mode)
+	}
+	if !cursorACPPermissionModes.Has(mode) {
+		mode = proto.ModeBypass
+	}
+	b.mu.Lock()
+	b.defaultMode = mode
+	b.mu.Unlock()
+}
+
+func (b *cursorACPBridge) defaultPermissionMode() string {
+	b.mu.Lock()
+	mode := b.defaultMode
+	b.mu.Unlock()
+	if cursorACPPermissionModes.Has(mode) {
+		return mode
+	}
+	return proto.ModeBypass
 }
 
 func (b *cursorACPBridge) run(ctx context.Context, version string) error {
@@ -369,7 +424,7 @@ func (b *cursorACPBridge) refresh(force bool) {
 				title:     rec.Title,
 				dir:       rec.Dir,
 				storeDB:   rec.StoreDB,
-				mode:      cmp.Or(st.PermissionMode, proto.ModeDefault),
+				mode:      st.PermissionMode,
 				model:     st.Model,
 				effort:    st.Effort,
 				status:    cursorACPDiskStatus(rec.Modified, now),
@@ -635,7 +690,13 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 	}
 	cwd = filepath.Clean(cwd)
 
-	mode := normalizeCursorACPMode(p.PermissionMode)
+	mode := b.defaultPermissionMode()
+	if strings.TrimSpace(p.PermissionMode) != "" {
+		mode = normalizeCursorACPMode(p.PermissionMode)
+		if !cursorACPPermissionModes.Has(mode) {
+			return nil, &rpc.Error{Code: "unsupported", Message: "unsupported permission mode: " + p.PermissionMode}
+		}
+	}
 	model := strings.TrimSpace(p.Model)
 	effort := strings.TrimSpace(p.Effort)
 
@@ -1066,7 +1127,7 @@ func (b *cursorACPBridge) getOrDiscoverSession(id string) (*cursorACPSession, er
 		title:     rec.Title,
 		dir:       rec.Dir,
 		storeDB:   rec.StoreDB,
-		mode:      cmp.Or(st.PermissionMode, proto.ModeDefault),
+		mode:      st.PermissionMode,
 		model:     st.Model,
 		effort:    st.Effort,
 		status:    cursorACPDiskStatus(rec.Modified, time.Now().UTC()),
@@ -1181,6 +1242,8 @@ func (b *cursorACPBridge) ensureLoaded(ctx context.Context, s *cursorACPSession)
 	s.applySessionMetadataLocked(loadRes.Modes, loadRes.Models, loadRes.ConfigOptions)
 	if desiredMode != "" {
 		s.mode = desiredMode
+	} else if s.mode == "" {
+		s.mode = proto.ModeDefault
 	}
 	if s.status == proto.StatusOffline {
 		s.status = proto.StatusIdle

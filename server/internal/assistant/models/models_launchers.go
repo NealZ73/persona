@@ -102,8 +102,9 @@ type LauncherView struct {
 	HasKey                 bool                    `json:"has_key,omitempty"`
 	Auth                   string                  `json:"auth,omitempty"`     // managed: api_key (x-api-key) or bearer
 	Machines               []string                `json:"machines,omitempty"` // zshrc: the machines whose rc file defines it; builtin: that have claude
-	Hidden                 bool                    `json:"hidden,omitempty"`
-	PermissionModes        proto.PermissionModeSet `json:"permission_modes,omitempty"`
+	Hidden                bool                    `json:"hidden,omitempty"`
+	PermissionModes       proto.PermissionModeSet `json:"permission_modes,omitempty"`
+	DefaultPermissionMode string                  `json:"default_permission_mode,omitempty"`
 	// RCFiles (source zshrc only): the files it was found in (~/.zshrc, ~/.bashrc: each machine's login shell's), for the group title.
 	RCFiles []string `json:"rc_files,omitempty"`
 	// Stale (zshrc, builtin): the machines of Machines that did not answer this time (offline, timed out, failed):

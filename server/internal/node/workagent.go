@@ -436,7 +436,7 @@ func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launche
 			if err != nil {
 				return nil, err
 			}
-			mode = cursorStartMode(mode)
+			mode = cmp.Or(mode, n.cursorDefaultPermissionMode())
 			n.ensureCursorHooksForLaunch() // cursorhooks.go: the pane reports its conversation from the first event
 		} else {
 			mode = ""

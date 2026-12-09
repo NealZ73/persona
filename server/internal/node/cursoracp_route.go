@@ -24,6 +24,28 @@ func (n *Node) setCursorACP(on bool) {
 	n.cursorACPOff.Store(!on)
 }
 
+func (n *Node) setCursorDefaultPermissionMode(mode string) {
+	mode = strings.TrimSpace(mode)
+	if mode != "" {
+		mode = normalizeCursorACPMode(mode)
+	}
+	if !cursorACPPermissionModes.Has(mode) {
+		mode = proto.ModeBypass
+	}
+	v := mode
+	n.cursorDefaultMode.Store(&v)
+	if n.runtimeHost != nil {
+		n.runtimeHost.setCursorACPDefaultMode(mode)
+	}
+}
+
+func (n *Node) cursorDefaultPermissionMode() string {
+	if p := n.cursorDefaultMode.Load(); p != nil && cursorACPPermissionModes.Has(*p) {
+		return *p
+	}
+	return proto.ModeBypass
+}
+
 func (n *Node) cursorACPEnabled() bool {
 	if n.cursorACPOff.Load() {
 		return false

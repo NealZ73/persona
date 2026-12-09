@@ -412,6 +412,9 @@ type Node struct {
 	// cursorACPOff disables the default Cursor ACP start path so new Cursor starts fall back to terminal mode
 	// (node.configure cursor_acp, cursoracp_route.go); off (ACP enabled) by default.
 	cursorACPOff atomic.Bool
+	// cursorDefaultMode is the configured default permission mode for new Cursor sessions when no explicit
+	// permission_mode is passed (node.configure cursor_default_permission_mode); defaults to bypassPermissions.
+	cursorDefaultMode atomic.Pointer[string]
 	// cursorPanes: which conversation each Cursor pane runs and its turn (cursor_pane.go)
 	cursorPanes cursorPanes
 	// cursorAsk: when each open Cursor approval card was first seen (cursorask.go)
@@ -2005,6 +2008,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			// CursorACP: master switch for starting new Cursor sessions through `cursor-agent acp` instead of a
 			// terminal pane (cursoracp_route.go). Defaults to true when omitted.
 			CursorACP *bool `json:"cursor_acp"`
+			// CursorDefaultPermissionMode: default permission mode for new Cursor sessions when no explicit
+			// permission_mode is passed (cursoracp_route.go, cursoracp_bridge.go). Defaults to bypassPermissions.
+			CursorDefaultPermissionMode *string `json:"cursor_default_permission_mode"`
 		}
 		if err := json.Unmarshal(params, &c); err != nil {
 			return nil, err
@@ -2059,10 +2065,13 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if c.CursorACP != nil {
 			n.setCursorACP(*c.CursorACP)
 		}
+		if c.CursorDefaultPermissionMode != nil {
+			n.setCursorDefaultPermissionMode(*c.CursorDefaultPermissionMode)
+		}
 		if c.ClaudeDirs != nil || ((c.HubFeatures == nil || c.MachineID != "") &&
 			c.Keep == nil && c.AgyIdleCompaction == nil && c.PendingInteractionSessions == nil &&
 			c.BotmuxOwnerUnionID == nil && c.ManagerFeatures == nil && c.CodexDirsBlocked == nil &&
-			c.CursorHistory == nil && c.CursorACP == nil) { // partial updates leave the directories
+			c.CursorHistory == nil && c.CursorACP == nil && c.CursorDefaultPermissionMode == nil) { // partial updates leave the directories
 			n.setKnownClaudeDirsWithExplicit(c.ClaudeDirs, c.ClaudeConfigDirs)
 		}
 		if c.ClaudeDirsBlocked != nil {
