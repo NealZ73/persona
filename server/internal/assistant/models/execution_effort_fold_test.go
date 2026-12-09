@@ -281,3 +281,14 @@ func TestCursorAgentModelsPreserveEffortOptionsAndFoldToConcreteModel(t *testing
 		})
 	}
 }
+
+func TestCursorPermissionModesSupported(t *testing.T) {
+	for _, mode := range []string{proto.ModeDefault, "acceptEdits", proto.ModePlan, proto.ModeBypass} {
+		if !PermissionModeSupported("cursor", 0, mode) {
+			t.Errorf("PermissionModeSupported(\"cursor\", 0, %q) = false, want true", mode)
+		}
+	}
+	if PermissionModeSupported("cursor", 0, "auto") {
+		t.Errorf("PermissionModeSupported(\"cursor\", 0, \"auto\") = true, want false")
+	}
+}

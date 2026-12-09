@@ -360,6 +360,7 @@ func (b *cursorACPBridge) refresh(force bool) {
 	for _, rec := range disk {
 		s, ok := b.sessions[rec.ID]
 		if !ok {
+			st := readCursorACPState(rec.Dir)
 			s = &cursorACPSession{
 				id:        rec.ID,
 				uuid:      rec.UUID,
@@ -367,7 +368,9 @@ func (b *cursorACPBridge) refresh(force bool) {
 				title:     rec.Title,
 				dir:       rec.Dir,
 				storeDB:   rec.StoreDB,
-				mode:      proto.ModeDefault,
+				mode:      cmp.Or(st.PermissionMode, proto.ModeDefault),
+				model:     st.Model,
+				effort:    st.Effort,
 				status:    cursorACPDiskStatus(rec.Modified, now),
 				updatedAt: rec.Modified,
 				toolCalls: make(map[string]*cursorACPToolCall),
@@ -588,8 +591,28 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 		if err != nil {
 			return nil, err
 		}
+		if p.PermissionMode != "" {
+			mode := normalizeCursorACPMode(p.PermissionMode)
+			if !cursorACPPermissionModes.Has(mode) {
+				return nil, &rpc.Error{Code: "unsupported", Message: "unsupported permission mode: " + p.PermissionMode}
+			}
+			s.mu.Lock()
+			s.mode = mode
+			s.persistStateLocked()
+			s.mu.Unlock()
+		}
 		if err := b.ensureLoaded(ctx, s); err != nil {
 			return nil, mapCursorACPError(err)
+		}
+		if p.PermissionMode != "" {
+			if err := b.applySessionMode(ctx, s, normalizeCursorACPMode(p.PermissionMode)); err != nil {
+				return nil, mapCursorACPError(err)
+			}
+		}
+		if strings.TrimSpace(p.Model) != "" || strings.TrimSpace(p.Effort) != "" {
+			if err := b.applySessionModelAndEffort(ctx, s, strings.TrimSpace(p.Model), strings.TrimSpace(p.Effort)); err != nil {
+				b.logf("cursor-acp %s: apply resume model=%q effort=%q: %v", s.id, p.Model, p.Effort, err)
+			}
 		}
 		if strings.TrimSpace(p.Prompt) != "" || len(p.Images) > 0 {
 			if _, err := b.enqueuePrompt(s, p.Prompt, p.Images); err != nil {
@@ -675,6 +698,7 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 	s.loaded = true
 	s.historyGen = 1
 	s.applySessionMetadataLocked(newRes.Modes, newRes.Models, newRes.ConfigOptions)
+	s.persistStateLocked()
 	s.mu.Unlock()
 
 	// Apply requested ACP mode (e.g., plan mode) before the first turn.
@@ -688,6 +712,9 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 			b.logf("cursor-acp %s: apply model=%q effort=%q: %v", sid, model, effort, err)
 		}
 	}
+	s.mu.Lock()
+	s.persistStateLocked()
+	s.mu.Unlock()
 
 	b.mu.Lock()
 	b.sessions[sid] = s
@@ -893,6 +920,9 @@ func (b *cursorACPBridge) handleModes(ctx context.Context, params json.RawMessag
 		if err := b.applySessionModelAndEffort(ctx, s, strings.TrimSpace(p.Model), strings.TrimSpace(p.Effort)); err != nil {
 			return nil, mapCursorACPError(err)
 		}
+		s.mu.Lock()
+		s.persistStateLocked()
+		s.mu.Unlock()
 	}
 	b.refresh(true)
 	s.mu.Lock()
@@ -1027,6 +1057,7 @@ func (b *cursorACPBridge) getOrDiscoverSession(id string) (*cursorACPSession, er
 	if s := b.sessions[rec.ID]; s != nil {
 		return s, nil
 	}
+	st := readCursorACPState(rec.Dir)
 	s := &cursorACPSession{
 		id:        rec.ID,
 		uuid:      rec.UUID,
@@ -1034,7 +1065,9 @@ func (b *cursorACPBridge) getOrDiscoverSession(id string) (*cursorACPSession, er
 		title:     rec.Title,
 		dir:       rec.Dir,
 		storeDB:   rec.StoreDB,
-		mode:      proto.ModeDefault,
+		mode:      cmp.Or(st.PermissionMode, proto.ModeDefault),
+		model:     st.Model,
+		effort:    st.Effort,
 		status:    cursorACPDiskStatus(rec.Modified, time.Now().UTC()),
 		updatedAt: rec.Modified,
 		toolCalls: make(map[string]*cursorACPToolCall),
@@ -1140,14 +1173,25 @@ func (b *cursorACPBridge) ensureLoaded(ctx context.Context, s *cursorACPSession)
 	s.loading = false
 	s.loaded = true
 	s.historyGen++
+	loadedACPMode := ""
+	if loadRes.Modes != nil {
+		loadedACPMode = strings.TrimSpace(loadRes.Modes.CurrentModeID)
+	}
 	s.applySessionMetadataLocked(loadRes.Modes, loadRes.Models, loadRes.ConfigOptions)
+	if desiredMode != "" {
+		s.mode = desiredMode
+	}
 	if s.status == proto.StatusOffline {
 		s.status = proto.StatusIdle
 	}
 	s.mu.Unlock()
 
 	// Re-apply Persona's mode, model, and effort if they differ from ACP's restored defaults.
+	wantACPMode := "agent"
 	if desiredMode == proto.ModePlan {
+		wantACPMode = "plan"
+	}
+	if desiredMode != "" && (desiredMode == proto.ModePlan || (loadedACPMode != "" && loadedACPMode != wantACPMode)) {
 		_ = b.applySessionMode(ctx, s, desiredMode)
 	}
 	if model != "" || effort != "" {
@@ -1160,10 +1204,23 @@ func (b *cursorACPBridge) ensureLoaded(ctx context.Context, s *cursorACPSession)
 	return nil
 }
 
+func (s *cursorACPSession) persistStateLocked() {
+	if s.dir == "" {
+		return
+	}
+	writeCursorACPState(s.dir, cursorACPState{
+		PermissionMode: normalizeCursorACPMode(s.mode),
+		Model:          strings.TrimSpace(s.model),
+		Effort:         normalizeCursorACPEffort(s.effort),
+	})
+}
+
 func (s *cursorACPSession) applySessionMetadataLocked(modes *acpModesState, models *acpModelsState, opts []acpConfigOption) {
-	if modes != nil && modes.CurrentModeID != "" {
-		if modes.CurrentModeID == "plan" && s.mode != proto.ModeBypass {
+	if modes != nil && modes.CurrentModeID != "" && s.mode == "" {
+		if modes.CurrentModeID == "plan" {
 			s.mode = proto.ModePlan
+		} else {
+			s.mode = proto.ModeDefault
 		}
 	}
 	if models != nil {
@@ -1455,6 +1512,7 @@ func (b *cursorACPBridge) applySessionMode(ctx context.Context, s *cursorACPSess
 	uuid := s.uuid
 	s.mode = mode
 	s.rev++
+	s.persistStateLocked()
 	s.mu.Unlock()
 	if proc != nil && proc.Alive() {
 		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -2156,11 +2214,11 @@ func normalizeCursorACPMode(mode string) string {
 	switch strings.TrimSpace(mode) {
 	case "", proto.ModeDefault, "auto":
 		return proto.ModeDefault
-	case "acceptEdits":
+	case "acceptEdits", "accept-edits":
 		return "acceptEdits"
 	case proto.ModePlan:
 		return proto.ModePlan
-	case proto.ModeBypass:
+	case proto.ModeBypass, "bypass":
 		return proto.ModeBypass
 	default:
 		return strings.TrimSpace(mode)

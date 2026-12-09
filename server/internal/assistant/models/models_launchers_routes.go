@@ -947,7 +947,7 @@ func (c *Component) populateDefaultPermissionModes(ctx context.Context, mid stri
 		switch agent {
 		case "agy":
 			shown[i].DefaultPermissionMode = proto.ModeBypass
-		case "codex", "traex":
+		case "codex", "traex", "cursor":
 			shown[i].DefaultPermissionMode = proto.ModeDefault
 		}
 	}

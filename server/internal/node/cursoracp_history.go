@@ -18,7 +18,61 @@ const (
 	cursorACPSessionsDir = "acp-sessions"
 	cursorACPMetaMax     = 16 << 10
 	cursorACPLockName    = ".persona-acp.lock"
+	cursorACPStateName   = ".persona-acp-state.json"
 )
+
+// cursorACPState persists Persona-side session preferences (permission_mode, model, effort)
+// alongside Cursor ACP's store.db so session/load and restarts never lose acceptEdits or
+// bypassPermissions (Cursor ACP itself only stores "agent" vs "plan"). Never touches cli-config.json.
+type cursorACPState struct {
+	PermissionMode string `json:"permission_mode,omitempty"`
+	Model          string `json:"model,omitempty"`
+	Effort         string `json:"effort,omitempty"`
+}
+
+func readCursorACPState(dir string) cursorACPState {
+	if strings.TrimSpace(dir) == "" {
+		return cursorACPState{}
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, cursorACPStateName))
+	if err != nil || len(raw) == 0 || len(raw) > cursorACPMetaMax {
+		return cursorACPState{}
+	}
+	var st cursorACPState
+	if json.Unmarshal(raw, &st) != nil {
+		return cursorACPState{}
+	}
+	if st.PermissionMode != "" {
+		st.PermissionMode = normalizeCursorACPMode(st.PermissionMode)
+		if !cursorACPPermissionModes.Has(st.PermissionMode) {
+			st.PermissionMode = ""
+		}
+	}
+	st.Model = strings.TrimSpace(st.Model)
+	st.Effort = normalizeCursorACPEffort(st.Effort)
+	return st
+}
+
+func writeCursorACPState(dir string, st cursorACPState) {
+	if strings.TrimSpace(dir) == "" {
+		return
+	}
+	if _, err := os.Stat(dir); err != nil {
+		return
+	}
+	raw, err := json.Marshal(st)
+	if err != nil {
+		return
+	}
+	tmp := filepath.Join(dir, cursorACPStateName+".tmp")
+	dst := filepath.Join(dir, cursorACPStateName)
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+	}
+}
 
 type cursorACPDiskSession struct {
 	ID       string // cursor-cli-<uuid>

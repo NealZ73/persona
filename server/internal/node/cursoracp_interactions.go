@@ -55,12 +55,12 @@ func cursorACPCardID(prefix, sessionID, toolCallID string, seq int64) string {
 	return "cursor-acp-" + prefix + "-" + hex.EncodeToString(h.Sum(nil))[:16]
 }
 
-// cursorACPAlwaysKeys computes fine-grained, hub-remembered session AlwaysKeys for
+// cursorACPAlwaysKeys computes Claude-compatible, hub-remembered session AlwaysKeys for
 // Cursor ACP permission cards (see server/internal/node/runtimes_events.go).
 // Cursor itself is ALWAYS answered with `allow-once` so ~/.cursor/cli-config.json
 // is never mutated; the hub remembers these keys for the session and auto-approves
 // matching future requests.
-func cursorACPAlwaysKeys(toolName string, toolInput json.RawMessage, origin string) []string {
+func cursorACPAlwaysKeys(toolName string, toolInput json.RawMessage, cwd, home, origin string) []string {
 	toolName = strings.TrimSpace(toolName)
 	if toolName == "" {
 		return nil
@@ -84,30 +84,33 @@ func cursorACPAlwaysKeys(toolName string, toolInput json.RawMessage, origin stri
 		if cmd == "" {
 			return nil
 		}
-		return []string{"cursor-command:" + cmd}
+		return []string{"tool:Bash"}
 	case "edit", "write", "multiedit", "notebookedit":
-		p := cursorACPInputPath(toolInput)
-		if p == "" {
+		scope := cursorACPFileRuleScope(toolInput, cwd, home)
+		if scope == "" {
 			return nil
 		}
-		return []string{"cursor-edit:" + p}
+		return []string{"tool:Edit(" + scope + ")"}
 	case "delete":
-		p := cursorACPInputPath(toolInput)
-		if p == "" {
+		scope := cursorACPFileRuleScope(toolInput, cwd, home)
+		if scope == "" {
 			return nil
 		}
-		return []string{"cursor-delete:" + p}
+		return []string{"tool:Delete(" + scope + ")"}
 	case "read":
-		p := cursorACPInputPath(toolInput)
-		if p == "" {
+		scope := cursorACPFileRuleScope(toolInput, cwd, home)
+		if scope == "" {
 			return nil
 		}
-		return []string{"cursor-read:" + p}
+		return []string{"tool:Read(" + scope + ")"}
 	default:
+		if isKnownUnscopedAlwaysTool(toolName) || strings.EqualFold(toolName, "Search") {
+			return []string{"tool:" + toolName}
+		}
 		if hasPathOrCommandInput(toolInput) {
 			return nil
 		}
-		return []string{"cursor-tool:" + toolName}
+		return []string{"tool:" + toolName}
 	}
 }
 
@@ -154,6 +157,12 @@ func cursorACPMapTool(tc acpPermissionToolCall, cached *cursorACPToolCall) (tool
 	if len(tc.Locations) > 0 {
 		locs = tc.Locations
 	}
+	// Cursor ACP emits kind:"edit" in session/request_permission for Delete calls even when the
+	// preceding tool_call had kind:"delete" and title "Delete `<path>`". Preserve delete so
+	// acceptEdits mode and Edit AlwaysKeys never auto-approve file deletion.
+	if kind == "edit" && ((cached != nil && strings.EqualFold(strings.TrimSpace(cached.Kind), "delete")) || strings.HasPrefix(title, "Delete ")) {
+		kind = "delete"
+	}
 
 	switch kind {
 	case "execute":
@@ -162,7 +171,7 @@ func cursorACPMapTool(tc acpPermissionToolCall, cached *cursorACPToolCall) (tool
 		if cmd != "" {
 			toolInput, _ = json.Marshal(map[string]string{"command": cmd})
 			summary = cmd
-			alwaysLabel = "Always allow this command in this session"
+			alwaysLabel = "Always allow Bash in this session"
 		} else {
 			toolInput = rawInputOrEmpty(rawInput)
 			summary = title
@@ -179,7 +188,7 @@ func cursorACPMapTool(tc acpPermissionToolCall, cached *cursorACPToolCall) (tool
 		if p != "" {
 			toolInput, _ = json.Marshal(map[string]string{"file_path": p})
 			summary = p
-			alwaysLabel = "Always allow editing this file in this session"
+			alwaysLabel = "Always allow editing files in this directory"
 		} else {
 			toolInput = rawInputOrEmpty(rawInput)
 			summary = title
@@ -190,7 +199,7 @@ func cursorACPMapTool(tc acpPermissionToolCall, cached *cursorACPToolCall) (tool
 		if p != "" {
 			toolInput, _ = json.Marshal(map[string]string{"file_path": p})
 			summary = p
-			alwaysLabel = "Always allow deleting this file in this session"
+			alwaysLabel = "Always allow deleting files in this directory"
 		} else {
 			toolInput = rawInputOrEmpty(rawInput)
 			summary = title
@@ -201,7 +210,7 @@ func cursorACPMapTool(tc acpPermissionToolCall, cached *cursorACPToolCall) (tool
 		if p != "" {
 			toolInput, _ = json.Marshal(map[string]string{"file_path": p})
 			summary = p
-			alwaysLabel = "Always allow reading this file in this session"
+			alwaysLabel = "Always allow reading files in this directory"
 		} else {
 			toolInput = rawInputOrEmpty(rawInput)
 			summary = title
@@ -363,12 +372,9 @@ func (b *cursorACPBridge) handleACPPermission(ctx context.Context, s *cursorACPS
 
 	toolName, toolInput, summary, alwaysLabel := cursorACPMapTool(p.ToolCall, cached)
 
-	// In bypassPermissions (Allow all), auto-approve with allow-once (NEVER allow-always!).
-	if mode == proto.ModeBypass && allowOnceID != "" {
-		return acpPermissionSelected(allowOnceID), nil
-	}
-	// In acceptEdits mode, auto-approve file edit requests with allow-once.
-	if mode == "acceptEdits" && (toolName == "Edit" || toolName == "Write") && allowOnceID != "" {
+	// Auto-approve with allow-once (NEVER allow-always so ~/.cursor/cli-config.json is never mutated)
+	// when allowed by permission mode, user's read-only ~/.cursor/cli-config.json rules, or safe read-only defaults.
+	if allowOnceID != "" && cursorACPAutoApprove(mode, toolName, toolInput, cwd, b.home) {
 		return acpPermissionSelected(allowOnceID), nil
 	}
 

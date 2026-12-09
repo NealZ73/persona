@@ -932,7 +932,7 @@ func (n *Node) runtimeAlwaysKeys(h *runtimeConn, rt string, ix *proto.Interactio
 		return nil
 	}
 	if rt == cursorACPRuntimeID {
-		return cursorACPAlwaysKeys(toolName, ix.ToolInput, n.assistantOrigin(assistantSid))
+		return cursorACPAlwaysKeys(toolName, ix.ToolInput, ix.Cwd, n.home, n.assistantOrigin(assistantSid))
 	}
 	if strings.EqualFold(toolName, "Bash") && n.assistantOrigin(assistantSid) == originInbox {
 		return nil

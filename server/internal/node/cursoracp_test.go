@@ -450,6 +450,12 @@ func runFakeCursorACPServer() {
 			case strings.Contains(text, "RUN_PERM"):
 				// Emit tool_call + tool_call_update carrying rawInput.command, then
 				// request_permission WITHOUT rawInput and with a newline in toolCallId.
+				// Use non-read-only commands (different on "second") to prove hub AlwaysKeys ("tool:Bash")
+				// auto-approves subsequent Bash commands in the same session without mutating cli-config.json.
+				cmd := "npm run build"
+				if strings.Contains(text, "second") {
+					cmd = "npm test"
+				}
 				callID := "call-bash\nwith-newline"
 				send(map[string]any{
 					"jsonrpc": "2.0",
@@ -459,10 +465,10 @@ func runFakeCursorACPServer() {
 						"update": map[string]any{
 							"sessionUpdate": "tool_call",
 							"toolCallId":    callID,
-							"title":         "`git status --short`",
+							"title":         "`" + cmd + "`",
 							"kind":          "execute",
 							"status":        "pending",
-							"rawInput":      map[string]any{"command": "git status --short"},
+							"rawInput":      map[string]any{"command": cmd},
 						},
 					},
 				})
@@ -470,7 +476,7 @@ func runFakeCursorACPServer() {
 					"sessionId": p.SessionID,
 					"toolCall": map[string]any{
 						"toolCallId": callID,
-						"title":      "`git status`",
+						"title":      "`npm`",
 						"kind":       "execute",
 						"status":     "pending",
 					},
@@ -927,8 +933,8 @@ func TestCursorACPStartEnvPermissionsAlwaysAllowAndRefusal(t *testing.T) {
 	if strings.Contains(card.ToolUseID, "\n") {
 		t.Errorf("card.ToolUseID contains newline: %q", card.ToolUseID)
 	}
-	if !slices.Equal(card.AlwaysKeys, []string{"cursor-command:git status --short"}) {
-		t.Errorf("card.AlwaysKeys = %v, want [cursor-command:git status --short]", card.AlwaysKeys)
+	if !slices.Equal(card.AlwaysKeys, []string{"tool:Bash"}) {
+		t.Errorf("card.AlwaysKeys = %v, want [tool:Bash]", card.AlwaysKeys)
 	}
 
 	// 2. Send the same command again: hub AlwaysKeys remembers it so userCardsShown stays 1,
