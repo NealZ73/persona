@@ -497,6 +497,24 @@ func toModelOffers(models []proto.ChannelModel, aliases map[string]string) []lau
 		}
 		if m.EffortWire != nil {
 			ew = toEffortWire(m.EffortWire.Via)
+			if len(m.EffortWire.Map) > 0 {
+				keys := make([]string, 0, len(m.EffortWire.Map))
+				for k := range m.EffortWire.Map {
+					keys = append(keys, k)
+				}
+				slices.Sort(keys)
+				var mappings []launch.EffortModelMapping
+				for _, k := range keys {
+					eff, ef := outcome.Unpack(launch.ParseEffort(k))
+					mid, mf := outcome.Unpack(launch.ParseModelID(m.EffortWire.Map[k]))
+					if ef == nil && mf == nil {
+						mappings = append(mappings, launch.NewEffortModelMapping(eff, mid))
+					}
+				}
+				if len(mappings) > 0 {
+					b = b.WithEffortModels(launch.NewEffortModelList(mappings))
+				}
+			}
 		}
 		b = b.WithWire(tier, wireModel, ew)
 		offer, of := outcome.Unpack(b.Build())

@@ -104,6 +104,71 @@ func runFakeCursorACPServer() {
 
 	var curSession *fakeACPState
 	var sessionMu sync.Mutex
+	var parameterizedPicker bool
+
+	buildParamConfigOptions := func(st *fakeACPState) []map[string]any {
+		curModel := st.Model
+		if curModel == "" {
+			curModel = "auto-smart"
+		}
+		opts := []map[string]any{
+			{
+				"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": st.Mode,
+				"options": []map[string]any{
+					{"value": "agent", "name": "Agent"},
+					{"value": "plan", "name": "Plan"},
+				},
+			},
+			{
+				"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": curModel,
+				"options": []map[string]any{
+					{"value": "auto-smart", "name": "Auto"},
+					{"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+					{"value": "gpt-5.3-codex", "name": "Codex 5.3"},
+					{"value": "gpt-5.5", "name": "GPT-5.5"},
+				},
+			},
+		}
+		switch curModel {
+		case "gemini-4-neon":
+			eff := st.Effort
+			if eff == "" {
+				eff = "medium"
+			}
+			opts = append(opts,
+				map[string]any{
+					"id": "context", "name": "Context", "category": "model_config", "type": "select", "currentValue": "300k",
+					"options": []map[string]any{{"value": "300k", "name": "300k"}, {"value": "1m", "name": "1m"}},
+				},
+				map[string]any{
+					"id": "reasoning_effort", "name": "Reasoning Effort", "category": "thought_level", "type": "select", "currentValue": eff,
+					"options": []map[string]any{
+						{"value": "low", "name": "Low"},
+						{"value": "medium", "name": "Medium"},
+						{"value": "high", "name": "High"},
+						{"value": "xhigh", "name": "Extra High"},
+					},
+				},
+			)
+		case "gpt-5.3-codex", "gpt-5.5":
+			eff := st.Effort
+			if eff == "" {
+				eff = "medium"
+			}
+			opts = append(opts,
+				map[string]any{
+					"id": "reasoning", "name": "Reasoning", "category": "thought_level", "type": "select", "currentValue": eff,
+					"options": []map[string]any{
+						{"value": "low", "name": "Low"},
+						{"value": "medium", "name": "Medium"},
+						{"value": "high", "name": "High"},
+						{"value": "extra-high", "name": "Extra High"},
+					},
+				},
+			)
+		}
+		return opts
+	}
 
 	saveSession := func(st *fakeACPState) {
 		if cursorHome == "" || st == nil || st.UUID == "" {
@@ -144,7 +209,14 @@ func runFakeCursorACPServer() {
 		case "initialize":
 			var p map[string]any
 			_ = json.Unmarshal(msg.Params, &p)
-			appendCursorACPTrace(traceFile, map[string]any{"event": "initialize", "params": p})
+			if caps, _ := p["clientCapabilities"].(map[string]any); caps != nil {
+				if meta, _ := caps["_meta"].(map[string]any); meta != nil {
+					if v, _ := meta["parameterizedModelPicker"].(bool); v {
+						parameterizedPicker = true
+					}
+				}
+			}
+			appendCursorACPTrace(traceFile, map[string]any{"event": "initialize", "params": p, "parameterized": parameterizedPicker})
 			replyOK(map[string]any{
 				"protocolVersion": 1,
 				"agentInfo":       map[string]any{"name": "cursor-agent-fake", "version": "1.0.0"},
@@ -167,12 +239,19 @@ func runFakeCursorACPServer() {
 			if fixed := os.Getenv("FAKE_CURSOR_ACP_UUID"); fixed != "" {
 				uuid = fixed
 			}
+			initModel := startupModel
+			initEffort := "medium"
+			if scenario == "parameterized" {
+				// Real cursor-agent acp ignores --model on session/new and starts from config default.
+				initModel = "auto-smart"
+				initEffort = "low"
+			}
 			st := &fakeACPState{
 				UUID:   uuid,
 				Cwd:    p.Cwd,
-				Model:  startupModel,
+				Model:  initModel,
 				Mode:   "agent",
-				Effort: "medium",
+				Effort: initEffort,
 			}
 			sessionMu.Lock()
 			curSession = st
@@ -190,6 +269,40 @@ func runFakeCursorACPServer() {
 					},
 				},
 			})
+			if scenario == "parameterized" && parameterizedPicker {
+				replyOK(map[string]any{
+					"sessionId":     uuid,
+					"modes":         map[string]any{"currentModeId": "agent"},
+					"models":        map[string]any{"currentModelId": st.Model},
+					"configOptions": buildParamConfigOptions(st),
+				})
+				return
+			}
+			if scenario == "parameterized" {
+				// Without parameterizedModelPicker, real cursor-agent exposes only bracketed variant IDs and no thought_level option.
+				replyOK(map[string]any{
+					"sessionId": uuid,
+					"modes":     map[string]any{"currentModeId": "agent"},
+					"models": map[string]any{
+						"currentModelId": "auto-smart[optimize_for=balanced]",
+						"availableModels": []map[string]any{
+							{"modelId": "auto-smart[optimize_for=balanced]", "name": "Auto"},
+							{"modelId": "gemini-4-neon[context=300k,reasoning_effort=medium]", "name": "Gemini 4 Neon Medium"},
+						},
+					},
+					"configOptions": []map[string]any{
+						{
+							"id": "model", "name": "Model", "category": "model", "type": "select",
+							"currentValue": "auto-smart[optimize_for=balanced]",
+							"options": []map[string]any{
+								{"value": "auto-smart[optimize_for=balanced]", "name": "Auto"},
+								{"value": "gemini-4-neon[context=300k,reasoning_effort=medium]", "name": "Gemini 4 Neon Medium"},
+							},
+						},
+					},
+				})
+				return
+			}
 			replyOK(map[string]any{
 				"sessionId": uuid,
 				"modes":     map[string]any{"currentModeId": "agent"},
@@ -224,6 +337,11 @@ func runFakeCursorACPServer() {
 			if st == nil {
 				st = &fakeACPState{UUID: p.SessionID, Cwd: p.Cwd, Mode: "agent"}
 			}
+			if scenario == "parameterized" {
+				// On restart, real cursor-agent acp defaults back to config unless re-applied.
+				st.Model = "auto-smart"
+				st.Effort = "low"
+			}
 			sessionMu.Lock()
 			curSession = st
 			sessionMu.Unlock()
@@ -239,10 +357,14 @@ func runFakeCursorACPServer() {
 					},
 				})
 			}
-			replyOK(map[string]any{
+			loadResp := map[string]any{
 				"modes":  map[string]any{"currentModeId": st.Mode},
 				"models": map[string]any{"currentModelId": st.Model},
-			})
+			}
+			if scenario == "parameterized" && parameterizedPicker {
+				loadResp["configOptions"] = buildParamConfigOptions(st)
+			}
+			replyOK(loadResp)
 
 		case "session/set_mode":
 			var p struct {
@@ -283,12 +405,20 @@ func runFakeCursorACPServer() {
 			_ = json.Unmarshal(msg.Params, &p)
 			appendCursorACPTrace(traceFile, map[string]any{"event": "session/set_config_option", "configId": p.ConfigID, "value": p.Value})
 			sessionMu.Lock()
+			var respOpts any = []any{}
 			if curSession != nil {
-				curSession.Effort = p.Value
+				if p.ConfigID == "model" {
+					curSession.Model = p.Value
+				} else {
+					curSession.Effort = p.Value
+				}
 				saveSession(curSession)
+				if scenario == "parameterized" && parameterizedPicker {
+					respOpts = buildParamConfigOptions(curSession)
+				}
 			}
 			sessionMu.Unlock()
-			replyOK(map[string]any{"configOptions": []any{}})
+			replyOK(map[string]any{"configOptions": respOpts})
 
 		case "session/prompt":
 			var p struct {
@@ -421,6 +551,31 @@ func runFakeCursorACPServer() {
 				})
 				appendCursorACPTrace(traceFile, map[string]any{"event": "create_plan_response", "result": resp.Result})
 
+			case strings.Contains(text, "MULTI_CHUNK"):
+				thought := map[string]any{
+					"sessionUpdate": "agent_thought_chunk",
+					"content":       map[string]any{"type": "text", "text": "Checking model and effort..."},
+				}
+				send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": p.SessionID, "update": thought}})
+				chunks := []string{
+					"Model: Gemini 4 Neon\n",
+					"Effort: 0.50 (",
+					"high)",
+				}
+				for _, c := range chunks {
+					ev := map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": c},
+					}
+					send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": p.SessionID, "update": ev}})
+				}
+				if st != nil {
+					st.History = append(st.History, thought, map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": strings.Join(chunks, "")},
+					})
+				}
+
 			default:
 				replyText := "echo:" + text
 				chunk := map[string]any{
@@ -531,7 +686,18 @@ func useFakeCursorACP(t *testing.T, cursorHome, scenario, uuid, traceFile string
 
 // setupCursorACPTestNode wires a Node + RuntimeHost + in-process cursorACPBridge
 // connected over net.Pipe(), with a controllable hub interaction handler.
+type cursorACPTestNotify struct {
+	Method string
+	Params json.RawMessage
+}
+
 func setupCursorACPTestNode(t *testing.T, home string, onAsk func(proto.Interaction) proto.Resolution) (*Node, *RuntimeHost, *[]proto.Interaction, context.CancelFunc) {
+	t.Helper()
+	n, rh, asked, _, cleanup := setupCursorACPTestNodeWithEvents(t, home, onAsk)
+	return n, rh, asked, cleanup
+}
+
+func setupCursorACPTestNodeWithEvents(t *testing.T, home string, onAsk func(proto.Interaction) proto.Resolution) (*Node, *RuntimeHost, *[]proto.Interaction, func() []cursorACPTestNotify, context.CancelFunc) {
 	t.Helper()
 	n, _ := testNode(t)
 	n.home = home
@@ -541,12 +707,19 @@ func setupCursorACPTestNode(t *testing.T, home string, onAsk func(proto.Interact
 
 	var askedMu sync.Mutex
 	var asked []proto.Interaction
+	var notifyMu sync.Mutex
+	var notifies []cursorACPTestNotify
 
 	// Wire a fake hub RPC peer so Node.ask forwards interaction.create cards to onAsk.
 	nodeEnd, hubEnd := net.Pipe()
 	ctx, cancel := context.WithCancel(context.Background())
 
 	hubPeer := rpc.New("h", hubEnd)
+	hubPeer.OnEvent = func(method string, params json.RawMessage) {
+		notifyMu.Lock()
+		notifies = append(notifies, cursorACPTestNotify{Method: method, Params: slices.Clone(params)})
+		notifyMu.Unlock()
+	}
 	hubPeer.OnRequest = func(_ context.Context, method string, params json.RawMessage) (any, error) {
 		if method == "interaction.create" {
 			var wrap struct {
@@ -604,7 +777,12 @@ func setupCursorACPTestNode(t *testing.T, home string, onAsk func(proto.Interact
 		rh.waitDone()
 	}
 	t.Cleanup(cleanup)
-	return n, rh, &asked, cleanup
+	getNotifies := func() []cursorACPTestNotify {
+		notifyMu.Lock()
+		defer notifyMu.Unlock()
+		return slices.Clone(notifies)
+	}
+	return n, rh, &asked, getNotifies, cleanup
 }
 
 func waitCursorACPTrace(t *testing.T, traceFile, event string, minCount int) []map[string]any {
@@ -1310,4 +1488,545 @@ func TestCursorACPRealLive(t *testing.T) {
 		t.Fatalf("recovered session did not recall earlier context: %s", items3)
 	}
 	t.Logf("step 3 recovery succeeded! session/load restored full history and replied with RECOVERED_OK + ACP_LIVE_TOKEN_9481")
+}
+
+// Reproduces Bug #2 on the node side: real `cursor-agent acp` ignores the CLI `--model` flag on
+// `session/new` and requires negotiating `clientCapabilities._meta.parameterizedModelPicker = true`
+// and calling `session/set_config_option` for both `model` and the model's `thought_level` option.
+// Also verifies that a pre-folded concrete Cursor ID like "gemini-4-neon-high" (with empty effort)
+// and irregular IDs like "gpt-5.5-extra-high" decompose cleanly and are re-applied on session/load.
+func TestCursorACPStartAppliesParameterizedModelAndEffort(t *testing.T) {
+	home := t.TempDir()
+	cursorHome := filepath.Join(home, ".cursor")
+	traceFile := filepath.Join(t.TempDir(), "trace.jsonl")
+	uuid := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	useFakeCursorACP(t, cursorHome, "parameterized", uuid, traceFile)
+
+	n, _, _, _ := setupCursorACPTestNode(t, home, nil)
+	workDir := t.TempDir()
+
+	// Start with pre-folded model "gemini-4-neon-high" and empty effort (what hub launch.Resolve sends).
+	raw, err := nodeCall(t, n, "session.start", map[string]any{
+		"cwd":             workDir,
+		"launcher":        "cursor",
+		"model":           "gemini-4-neon-high",
+		"permission_mode": "default",
+		"prompt":          "hello parameterized",
+	})
+	if err != nil {
+		t.Fatalf("session.start: %v", err)
+	}
+	var startRes struct {
+		Session struct {
+			SessionID string `json:"session_id"`
+			Model     string `json:"model"`
+			Effort    string `json:"effort"`
+		} `json:"session"`
+	}
+	if err := json.Unmarshal(raw, &startRes); err != nil {
+		t.Fatalf("unmarshal start: %v", err)
+	}
+	sid := startRes.Session.SessionID
+	if startRes.Session.Effort != "high" {
+		t.Fatalf("session.start effort = %q, want %q (raw=%s)", startRes.Session.Effort, "high", string(raw))
+	}
+
+	waitCursorACPTrace(t, traceFile, "session/prompt", 1)
+	entries := readCursorACPTrace(t, traceFile)
+	var sawParamInit, sawSetModel, sawSetEffort bool
+	for _, e := range entries {
+		switch e["event"] {
+		case "initialize":
+			if v, _ := e["parameterized"].(bool); v {
+				sawParamInit = true
+			}
+		case "session/set_config_option":
+			if e["configId"] == "model" && e["value"] == "gemini-4-neon" {
+				sawSetModel = true
+			}
+			if e["configId"] == "reasoning_effort" && e["value"] == "high" {
+				sawSetEffort = true
+			}
+		}
+	}
+	if !sawParamInit {
+		t.Fatalf("initialize did not advertise clientCapabilities._meta.parameterizedModelPicker=true; trace=%+v", entries)
+	}
+	if !sawSetModel || !sawSetEffort {
+		t.Fatalf("expected session/set_config_option for model=gemini-4-neon and reasoning_effort=high; sawSetModel=%v sawSetEffort=%v trace=%+v",
+			sawSetModel, sawSetEffort, entries)
+	}
+
+	// Switch to gpt-5.5 with xhigh via session.modes (fake ACP uses configId="reasoning" and value="extra-high").
+	if _, err := nodeCall(t, n, "session.modes", map[string]any{
+		"session_id": sid,
+		"model":      "gpt-5.5",
+		"effort":     "xhigh",
+	}); err != nil {
+		t.Fatalf("session.modes: %v", err)
+	}
+	entries = readCursorACPTrace(t, traceFile)
+	var sawGPTModel, sawGPTExtraHigh bool
+	for _, e := range entries {
+		if e["event"] == "session/set_config_option" {
+			if e["configId"] == "model" && e["value"] == "gpt-5.5" {
+				sawGPTModel = true
+			}
+			if e["configId"] == "reasoning" && e["value"] == "extra-high" {
+				sawGPTExtraHigh = true
+			}
+		}
+	}
+	if !sawGPTModel || !sawGPTExtraHigh {
+		t.Fatalf("session.modes did not map gpt-5.5 + xhigh to model=gpt-5.5 & reasoning=extra-high; trace=%+v", entries)
+	}
+
+	// Close subprocess and trigger session/load on next prompt: model & effort must be re-applied.
+	if _, err := nodeCall(t, n, "session.close", map[string]any{"session_id": sid}); err != nil {
+		t.Fatalf("session.close: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": sid, "text": "after reload"}); err != nil {
+		t.Fatalf("session.send after close: %v", err)
+	}
+	waitCursorACPTrace(t, traceFile, "session/prompt", 2)
+	entries = readCursorACPTrace(t, traceFile)
+	reapplyModel, reapplyEffort := 0, 0
+	seenLoad := false
+	for _, e := range entries {
+		if e["event"] == "session/load" {
+			seenLoad = true
+			continue
+		}
+		if seenLoad && e["event"] == "session/set_config_option" {
+			if e["configId"] == "model" && e["value"] == "gpt-5.5" {
+				reapplyModel++
+			}
+			if e["configId"] == "reasoning" && e["value"] == "extra-high" {
+				reapplyEffort++
+			}
+		}
+	}
+	if reapplyModel == 0 || reapplyEffort == 0 {
+		t.Fatalf("session/load did not re-apply model & effort after subprocess restart; reapplyModel=%d reapplyEffort=%d trace=%+v",
+			reapplyModel, reapplyEffort, entries)
+	}
+}
+
+// Reproduces Bug #3:
+// - session.delta must carry cumulative text (not single-chunk fragments) and clear with "" when flushed/done;
+// - session.items notifications must carry from_seq == items[0].Seq - 1 and items must have unique ID + non-zero TS;
+// - session.items RPC must return to_seq/has_more/history and support after_seq/before_seq/from_seq..through_seq;
+// - session/load replay must not duplicate items or emit stale streaming deltas.
+func TestCursorACPStreamingDeltasItemsProtocolAndReplayNoDuplicates(t *testing.T) {
+	home := t.TempDir()
+	cursorHome := filepath.Join(home, ".cursor")
+	traceFile := filepath.Join(t.TempDir(), "trace.jsonl")
+	uuid := "22222222-3333-4444-8555-666666666666"
+	useFakeCursorACP(t, cursorHome, "default", uuid, traceFile)
+
+	n, _, _, getNotifies, _ := setupCursorACPTestNodeWithEvents(t, home, nil)
+	workDir := t.TempDir()
+
+	raw, err := nodeCall(t, n, "session.start", map[string]any{
+		"cwd":             workDir,
+		"launcher":        "cursor",
+		"model":           "gemini-4-neon-high",
+		"permission_mode": "default",
+		"prompt":          "MULTI_CHUNK",
+	})
+	if err != nil {
+		t.Fatalf("session.start: %v", err)
+	}
+	var startRes struct {
+		Session struct {
+			SessionID string `json:"session_id"`
+		} `json:"session"`
+	}
+	if err := json.Unmarshal(raw, &startRes); err != nil {
+		t.Fatalf("unmarshal start: %v", err)
+	}
+	sid := startRes.Session.SessionID
+
+	// Watch the session so Node forwards session.delta and session.items to hubPeer.
+	if _, err := nodeCall(t, n, "session.watch", map[string]any{"session_id": sid}); err != nil {
+		t.Fatalf("session.watch: %v", err)
+	}
+
+	// Wait for the turn to complete (status no longer working).
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		listRaw, _ := nodeCall(t, n, "sessions.list", map[string]any{})
+		if strings.Contains(string(listRaw), sid) && !strings.Contains(string(listRaw), `"status":"working"`) {
+			itemsRaw, _ := nodeCall(t, n, "session.items", map[string]any{"session_id": sid, "limit": 50})
+			if strings.Contains(string(itemsRaw), "Effort: 0.50 (high)") {
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Send a second MULTI_CHUNK turn while already watched so we capture every delta from chunk 0 to clear "".
+	if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": sid, "text": "MULTI_CHUNK second"}); err != nil {
+		t.Fatalf("session.send: %v", err)
+	}
+	waitCursorACPTrace(t, traceFile, "session/prompt", 2)
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		listRaw, _ := nodeCall(t, n, "sessions.list", map[string]any{})
+		if !strings.Contains(string(listRaw), `"status":"working"`) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	// Give async notification pipe a brief beat to drain.
+	time.Sleep(50 * time.Millisecond)
+
+	// 1. Check session.delta stream: must be cumulative and end with empty "" clear.
+	var deltas []string
+	var pushedItems []struct {
+		FromSeq int          `json:"from_seq"`
+		ToSeq   int          `json:"to_seq"`
+		Items   []proto.Item `json:"items"`
+	}
+	for _, ev := range getNotifies() {
+		switch ev.Method {
+		case "session.delta":
+			var d struct {
+				SessionID string `json:"session_id"`
+				Text      string `json:"text"`
+			}
+			if json.Unmarshal(ev.Params, &d) == nil && d.SessionID == sid {
+				deltas = append(deltas, d.Text)
+			}
+		case "session.items":
+			var p struct {
+				SessionID string       `json:"session_id"`
+				FromSeq   int          `json:"from_seq"`
+				ToSeq     int          `json:"to_seq"`
+				Items     []proto.Item `json:"items"`
+			}
+			if json.Unmarshal(ev.Params, &p) == nil && p.SessionID == sid {
+				pushedItems = append(pushedItems, struct {
+					FromSeq int          `json:"from_seq"`
+					ToSeq   int          `json:"to_seq"`
+					Items   []proto.Item `json:"items"`
+				}{FromSeq: p.FromSeq, ToSeq: p.ToSeq, Items: p.Items})
+			}
+		}
+	}
+	wantFull := "Model: Gemini 4 Neon\nEffort: 0.50 (high)"
+	if len(deltas) == 0 {
+		t.Fatalf("expected session.delta notifications during MULTI_CHUNK turn, got none")
+	}
+	if deltas[len(deltas)-1] != "" {
+		t.Fatalf("final session.delta must be empty string to clear streaming state; got deltas=%q", deltas)
+	}
+	sawFullCumulative := false
+	for _, d := range deltas {
+		if d == "high)" || d == "Effort: 0.50 (" {
+			t.Fatalf("session.delta sent incremental chunk fragment %q instead of cumulative text; all deltas=%q", d, deltas)
+		}
+		if d == wantFull {
+			sawFullCumulative = true
+		}
+	}
+	if !sawFullCumulative {
+		t.Fatalf("expected cumulative session.delta %q, got deltas=%q", wantFull, deltas)
+	}
+
+	// 2. Check pushed session.items contract: from_seq == items[0].Seq - 1, non-empty unique IDs and non-zero TS.
+	if len(pushedItems) == 0 {
+		t.Fatalf("expected pushed session.items notifications, got none")
+	}
+	for _, batch := range pushedItems {
+		if len(batch.Items) == 0 {
+			continue
+		}
+		if batch.FromSeq != batch.Items[0].Seq-1 {
+			t.Fatalf("pushed session.items from_seq = %d, want %d (items[0].Seq - 1)", batch.FromSeq, batch.Items[0].Seq-1)
+		}
+		for _, it := range batch.Items {
+			if it.ID == "" {
+				t.Fatalf("pushed item seq=%d has empty ID: %+v", it.Seq, it)
+			}
+			if it.TS.IsZero() {
+				t.Fatalf("pushed item seq=%d has zero TS: %+v", it.Seq, it)
+			}
+		}
+	}
+
+	// 3. Check session.items RPC contract: to_seq, has_more, history, after_seq, from_seq..through_seq, session.item by item_id.
+	itemsRaw, err := nodeCall(t, n, "session.items", map[string]any{"session_id": sid, "limit": 50})
+	if err != nil {
+		t.Fatalf("session.items: %v", err)
+	}
+	var page map[string]any
+	if err := json.Unmarshal(itemsRaw, &page); err != nil {
+		t.Fatalf("unmarshal session.items: %v", err)
+	}
+	if _, ok := page["to_seq"]; !ok {
+		t.Fatalf("session.items missing to_seq field: %s", string(itemsRaw))
+	}
+	var typedPage struct {
+		Items   []proto.Item `json:"items"`
+		ToSeq   int          `json:"to_seq"`
+		History string       `json:"history"`
+	}
+	_ = json.Unmarshal(itemsRaw, &typedPage)
+	if len(typedPage.Items) != 6 { // 2 turns x (user + thinking + assistant text)
+		t.Fatalf("expected 6 items across 2 turns, got %d: %+v", len(typedPage.Items), typedPage.Items)
+	}
+	if typedPage.ToSeq != 6 {
+		t.Fatalf("to_seq = %d, want 6", typedPage.ToSeq)
+	}
+	seenIDs := map[string]bool{}
+	for i, it := range typedPage.Items {
+		if it.Seq != i+1 || it.ID == "" || seenIDs[it.ID] {
+			t.Fatalf("item[%d] bad seq/id: %+v", i, it)
+		}
+		seenIDs[it.ID] = true
+	}
+	// session.item by item_id
+	if _, err := nodeCall(t, n, "session.item", map[string]any{"session_id": sid, "item_id": typedPage.Items[2].ID}); err != nil {
+		t.Fatalf("session.item by item_id=%q failed: %v", typedPage.Items[2].ID, err)
+	}
+	// Range query from_seq..through_seq
+	rangeRaw, err := nodeCall(t, n, "session.items", map[string]any{"session_id": sid, "from_seq": 2, "through_seq": 4})
+	if err != nil {
+		t.Fatalf("session.items range: %v", err)
+	}
+	var rangePage struct {
+		Items []proto.Item `json:"items"`
+		ToSeq int          `json:"to_seq"`
+	}
+	_ = json.Unmarshal(rangeRaw, &rangePage)
+	if len(rangePage.Items) != 3 || rangePage.Items[0].Seq != 2 || rangePage.Items[2].Seq != 4 {
+		t.Fatalf("range query returned wrong items: %+v", rangePage)
+	}
+
+	// 4. Close subprocess and force session/load replay: history must NOT duplicate messages or emit live deltas.
+	if _, err := nodeCall(t, n, "session.close", map[string]any{"session_id": sid}); err != nil {
+		t.Fatalf("session.close: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	notifiesBeforeReload := len(getNotifies())
+
+	// Re-open by sending a 3rd turn -> triggers ensureLoaded (session/load replay) then 3rd prompt.
+	if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": sid, "text": "third turn"}); err != nil {
+		t.Fatalf("session.send after reload: %v", err)
+	}
+	waitCursorACPTrace(t, traceFile, "session/prompt", 3)
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		listRaw, _ := nodeCall(t, n, "sessions.list", map[string]any{})
+		if !strings.Contains(string(listRaw), `"status":"working"`) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	afterRaw, err := nodeCall(t, n, "session.items", map[string]any{"session_id": sid, "limit": 50})
+	if err != nil {
+		t.Fatalf("session.items after reload: %v", err)
+	}
+	var afterPage struct {
+		Items []proto.Item `json:"items"`
+		ToSeq int          `json:"to_seq"`
+	}
+	_ = json.Unmarshal(afterRaw, &afterPage)
+	// 2 replayed turns (6 items) + 3rd turn (user + assistant = 2 items) = 8 items, no duplicates!
+	assistantCount := 0
+	for _, it := range afterPage.Items {
+		if it.Role == "assistant" && it.Kind == "text" {
+			assistantCount++
+		}
+	}
+	if len(afterPage.Items) != 8 || assistantCount != 3 {
+		t.Fatalf("after session/load replay + 3rd turn, got %d items (%d assistant texts), want 8 items (3 assistant texts): %+v",
+			len(afterPage.Items), assistantCount, afterPage.Items)
+	}
+	// Final delta after 3rd turn must also clear to "".
+	var postReloadDeltas []string
+	for _, ev := range getNotifies()[notifiesBeforeReload:] {
+		if ev.Method == "session.delta" {
+			var d struct {
+				SessionID string `json:"session_id"`
+				Text      string `json:"text"`
+			}
+			if json.Unmarshal(ev.Params, &d) == nil && d.SessionID == sid {
+				postReloadDeltas = append(postReloadDeltas, d.Text)
+			}
+		}
+	}
+	if len(postReloadDeltas) == 0 || postReloadDeltas[len(postReloadDeltas)-1] != "" {
+		t.Fatalf("post-reload deltas must end with empty clear string, got %q", postReloadDeltas)
+	}
+}
+
+// TestCursorACPRealLiveModelEffortAndStreaming exercises the real `~/.local/bin/cursor-agent acp`
+// binary end-to-end for:
+// 1. model="gemini-4-neon" + effort="high" (resolved through cursorPaneStartModel + parameterizedModelPicker),
+// 2. cumulative session.delta streaming + empty "" clear on turn completion,
+// 3. session.items from_seq/to_seq/ID/TS contract,
+// 4. session.close + session/load replay without duplicate assistant replies.
+// Gated behind PERSONA_REAL_CURSOR_ACP=1.
+func TestCursorACPRealLiveModelEffortAndStreaming(t *testing.T) {
+	if os.Getenv("PERSONA_REAL_CURSOR_ACP") != "1" {
+		t.Skip("set PERSONA_REAL_CURSOR_ACP=1 to run live cursor-agent acp model/effort/streaming verification")
+	}
+	realHome := userHome()
+	t.Setenv("PERSONA_CURSOR_HOME", filepath.Join(realHome, ".cursor"))
+	home := t.TempDir()
+	n, _, _, getNotifies, _ := setupCursorACPTestNodeWithEvents(t, home, nil)
+	n.setCursorACP(true)
+	workDir := t.TempDir()
+
+	liveCall := func(method string, params any) (json.RawMessage, error) {
+		raw, err := json.Marshal(params)
+		if err != nil {
+			return nil, err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		res, err := n.handle(ctx, method, raw)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(res)
+	}
+
+	rawStart, err := liveCall("session.start", map[string]any{
+		"cwd":             workDir,
+		"launcher":        "cursor",
+		"model":           "gemini-4-neon",
+		"effort":          "high",
+		"permission_mode": "default",
+		"prompt":          "Do not use any tools. Reply in one short line with your exact model name and EFFORT LEVEL number.",
+	})
+	if err != nil {
+		t.Fatalf("live session.start: %v", err)
+	}
+	var startRes struct {
+		Session struct {
+			SessionID string `json:"session_id"`
+			Model     string `json:"model"`
+			Effort    string `json:"effort"`
+		} `json:"session"`
+	}
+	if err := json.Unmarshal(rawStart, &startRes); err != nil || startRes.Session.SessionID == "" {
+		t.Fatalf("bad live start response: %s (%v)", string(rawStart), err)
+	}
+	sid := startRes.Session.SessionID
+	if uuid, ok := cursorACPUUIDFromID(sid); ok {
+		t.Cleanup(func() {
+			_ = os.RemoveAll(filepath.Join(cursorACPSessionsRoot(realHome), uuid))
+		})
+	}
+	t.Logf("live started sid=%s model=%q effort=%q", sid, startRes.Session.Model, startRes.Session.Effort)
+	if startRes.Session.Model != "gemini-4-neon-high" || startRes.Session.Effort != "high" {
+		t.Fatalf("live start model=%q effort=%q, want gemini-4-neon-high / high", startRes.Session.Model, startRes.Session.Effort)
+	}
+	if _, err := nodeCall(t, n, "session.watch", map[string]any{"session_id": sid}); err != nil {
+		t.Fatalf("session.watch: %v", err)
+	}
+
+	waitDone := func(minAssistant int) []proto.Item {
+		deadline := time.Now().Add(90 * time.Second)
+		for time.Now().Before(deadline) {
+			listRaw, _ := nodeCall(t, n, "sessions.list", map[string]any{})
+			if !strings.Contains(string(listRaw), `"status":"working"`) && !strings.Contains(string(listRaw), `"status":"blocked"`) {
+				itemsRaw, err := nodeCall(t, n, "session.items", map[string]any{"session_id": sid, "limit": 50})
+				if err == nil {
+					var page struct {
+						Items []proto.Item `json:"items"`
+						ToSeq int          `json:"to_seq"`
+					}
+					if json.Unmarshal(itemsRaw, &page) == nil {
+						cnt := 0
+						for _, it := range page.Items {
+							if it.Role == "assistant" && it.Kind == "text" {
+								cnt++
+							}
+						}
+						if cnt >= minAssistant {
+							return page.Items
+						}
+					}
+				}
+			}
+			time.Sleep(300 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %d assistant replies", minAssistant)
+		return nil
+	}
+
+	items1 := waitDone(1)
+	t.Logf("turn 1 items (%d): %+v", len(items1), items1)
+	// Verify every item has unique non-empty ID, non-zero TS, and contiguous seqs.
+	for i, it := range items1 {
+		if it.Seq != i+1 || it.ID == "" || it.TS.IsZero() {
+			t.Fatalf("turn 1 item[%d] invalid: %+v", i, it)
+		}
+	}
+
+	// Send a second watched turn to verify cumulative streaming deltas + "" clear on real cursor-agent.
+	beforeTurn2 := len(getNotifies())
+	if _, err := nodeCall(t, n, "session.send", map[string]any{
+		"session_id": sid,
+		"text":       "Do not use any tools. Reply with exactly: LIVE_STREAM_CHECK_OK and repeat your EFFORT LEVEL number.",
+	}); err != nil {
+		t.Fatalf("live turn 2 send: %v", err)
+	}
+	items2 := waitDone(2)
+	time.Sleep(100 * time.Millisecond)
+
+	var deltas []string
+	for _, ev := range getNotifies()[beforeTurn2:] {
+		if ev.Method == "session.delta" {
+			var d struct {
+				SessionID string `json:"session_id"`
+				Text      string `json:"text"`
+			}
+			if json.Unmarshal(ev.Params, &d) == nil && d.SessionID == sid {
+				deltas = append(deltas, d.Text)
+			}
+		}
+	}
+	t.Logf("turn 2 deltas (%d): %q", len(deltas), deltas)
+	if len(deltas) < 2 || deltas[len(deltas)-1] != "" {
+		t.Fatalf("expected cumulative deltas ending in empty string, got %q", deltas)
+	}
+	for i := 1; i < len(deltas)-1; i++ {
+		if !strings.HasPrefix(deltas[i], deltas[i-1]) {
+			t.Fatalf("non-cumulative delta[%d]=%q does not extend delta[%d]=%q", i, deltas[i], i-1, deltas[i-1])
+		}
+	}
+	if !strings.Contains(deltas[len(deltas)-2], "0.50") {
+		t.Fatalf("expected gemini-4-neon high effort (0.50) in live reply, got %q", deltas[len(deltas)-2])
+	}
+
+	// Close subprocess and reload via session/load: verify history has exact 2 assistant replies (no duplicates).
+	if _, err := liveCall("session.close", map[string]any{"session_id": sid}); err != nil {
+		t.Fatalf("live session.close: %v", err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if _, err := liveCall("session.send", map[string]any{
+		"session_id": sid,
+		"text":       "Do not use any tools. Reply with exactly: LIVE_RELOAD_OK",
+	}); err != nil {
+		t.Fatalf("live turn 3 send after close: %v", err)
+	}
+	items3 := waitDone(3)
+	assistantTexts := 0
+	for _, it := range items3 {
+		if it.Role == "assistant" && it.Kind == "text" {
+			assistantTexts++
+		}
+	}
+	t.Logf("after reload items (%d, assistantTexts=%d; turn2 had %d items)", len(items3), assistantTexts, len(items2))
+	if assistantTexts != 3 {
+		t.Fatalf("expected exactly 3 assistant replies after session/load + 3rd turn (no duplicates), got %d: %+v", assistantTexts, items3)
+	}
 }

@@ -176,10 +176,17 @@ type cursorACPSession struct {
 	mode             string // Persona permission_mode: default, acceptEdits, plan, bypassPermissions
 	model            string
 	effort           string
+	modelConfigID    string
+	modelValues      []acpConfigOptionValue
 	thoughtConfigID  string
 	thoughtValues    []acpConfigOptionValue
+	fastConfigID     string
+	contextConfigID  string
+	contextValues    []acpConfigOptionValue
+	availableModels  []acpModelInfo
 	status           string
 	updatedAt        time.Time
+	rev              int64
 	lastText         string
 	plan             *proto.PlanInfo
 	externalOpenPID  int
@@ -503,6 +510,11 @@ func (s *cursorACPSession) rowMap() map[string]any {
 		"permission_mode":  cmp.Or(s.mode, proto.ModeDefault),
 		"permission_modes": cursorACPPermissionModes,
 	}
+	if s.rev > 0 {
+		row["rev"] = s.rev
+	} else if !s.updatedAt.IsZero() {
+		row["rev"] = s.updatedAt.UnixMilli()
+	}
 	if s.model != "" {
 		row["model"] = s.model
 	}
@@ -669,9 +681,12 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 	if mode == proto.ModePlan {
 		_ = b.applySessionMode(ctx, s, mode)
 	}
-	// Apply effort if parameterized config option is exposed and model didn't already pin it.
-	if effort != "" {
-		_ = b.applySessionEffort(ctx, s, effort)
+	// Apply requested model and/or effort via ACP config options (cursor-agent acp ignores
+	// --model on session/new and uses parameterizedModelPicker config options instead).
+	if model != "" || effort != "" {
+		if err := b.applySessionModelAndEffort(ctx, s, model, effort); err != nil {
+			b.logf("cursor-acp %s: apply model=%q effort=%q: %v", sid, model, effort, err)
+		}
 	}
 
 	b.mu.Lock()
@@ -771,9 +786,6 @@ func (b *cursorACPBridge) handleClose(_ context.Context, params json.RawMessage)
 func (b *cursorACPBridge) handleItems(ctx context.Context, params json.RawMessage) (any, error) {
 	var p struct {
 		SessionID string `json:"session_id"`
-		Limit     int    `json:"limit"`
-		BeforeSeq *int   `json:"before_seq"`
-		AfterSeq  *int   `json:"after_seq"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, &rpc.Error{Code: "invalid_params", Message: err.Error()}
@@ -793,62 +805,18 @@ func (b *cursorACPBridge) handleItems(ctx context.Context, params json.RawMessag
 
 	s.mu.Lock()
 	items := slices.Clone(s.items)
+	toSeq := s.nextSeq
 	history := s.historyTokenLocked()
 	s.mu.Unlock()
 
-	limit := p.Limit
-	if limit <= 0 || limit > 500 {
-		limit = 100
-	}
-	var filtered []proto.Item
-	hasMore := false
-	switch {
-	case p.AfterSeq != nil:
-		for _, it := range items {
-			if it.Seq > *p.AfterSeq {
-				filtered = append(filtered, it)
-			}
-		}
-		if len(filtered) > limit {
-			filtered = filtered[:limit]
-			hasMore = true
-		}
-	case p.BeforeSeq != nil:
-		for _, it := range items {
-			if it.Seq < *p.BeforeSeq {
-				filtered = append(filtered, it)
-			}
-		}
-		if len(filtered) > limit {
-			filtered = filtered[len(filtered)-limit:]
-			hasMore = true
-		}
-	default:
-		if len(items) > limit {
-			filtered = items[len(items)-limit:]
-			hasMore = true
-		} else {
-			filtered = items
-		}
-	}
-	if filtered == nil {
-		filtered = []proto.Item{}
-	}
-	nextSeq := 0
-	if len(items) > 0 {
-		nextSeq = items[len(items)-1].Seq + 1
-	}
-	return map[string]any{
-		"items":    filtered,
-		"has_more": hasMore,
-		"history":  history,
-		"next_seq": nextSeq,
-	}, nil
+	return cursorItemsOf(&cursorSnapshot{items: items, toSeq: toSeq, history: history}, params), nil
 }
 
 func (b *cursorACPBridge) handleItem(ctx context.Context, params json.RawMessage) (any, error) {
 	var p struct {
 		SessionID string `json:"session_id"`
+		ItemID    string `json:"item_id"`
+		ID        string `json:"id"`
 		Seq       int    `json:"seq"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil {
@@ -866,14 +834,15 @@ func (b *cursorACPBridge) handleItem(ctx context.Context, params json.RawMessage
 			return nil, mapCursorACPError(err)
 		}
 	}
+	wantID := cmp.Or(strings.TrimSpace(p.ItemID), strings.TrimSpace(p.ID))
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, it := range s.items {
-		if it.Seq == p.Seq {
+		if (wantID != "" && it.ID == wantID) || (p.Seq > 0 && it.Seq == p.Seq) {
 			return it, nil
 		}
 	}
-	return nil, &rpc.Error{Code: codeNotFound, Message: fmt.Sprintf("item %d not found", p.Seq)}
+	return nil, &rpc.Error{Code: codeNotFound, Message: fmt.Sprintf("item %s/%d not found", wantID, p.Seq)}
 }
 
 func (b *cursorACPBridge) handleWatch(_ context.Context, params json.RawMessage, on bool) (any, error) {
@@ -920,13 +889,8 @@ func (b *cursorACPBridge) handleModes(ctx context.Context, params json.RawMessag
 			return nil, mapCursorACPError(err)
 		}
 	}
-	if strings.TrimSpace(p.Model) != "" {
-		if err := b.applySessionModel(ctx, s, strings.TrimSpace(p.Model)); err != nil {
-			return nil, mapCursorACPError(err)
-		}
-	}
-	if strings.TrimSpace(p.Effort) != "" {
-		if err := b.applySessionEffort(ctx, s, strings.TrimSpace(p.Effort)); err != nil {
+	if strings.TrimSpace(p.Model) != "" || strings.TrimSpace(p.Effort) != "" {
+		if err := b.applySessionModelAndEffort(ctx, s, strings.TrimSpace(p.Model), strings.TrimSpace(p.Effort)); err != nil {
 			return nil, mapCursorACPError(err)
 		}
 	}
@@ -1093,6 +1057,7 @@ func (b *cursorACPBridge) ensureLoaded(ctx context.Context, s *cursorACPSession)
 	}
 	cwd := s.cwd
 	model := s.model
+	effort := s.effort
 	uuid := s.uuid
 	dir := s.dir
 	storeDB := s.storeDB
@@ -1181,9 +1146,14 @@ func (b *cursorACPBridge) ensureLoaded(ctx context.Context, s *cursorACPSession)
 	}
 	s.mu.Unlock()
 
-	// Re-apply Persona's mode if it differs from ACP's restored mode.
+	// Re-apply Persona's mode, model, and effort if they differ from ACP's restored defaults.
 	if desiredMode == proto.ModePlan {
 		_ = b.applySessionMode(ctx, s, desiredMode)
+	}
+	if model != "" || effort != "" {
+		if err := b.applySessionModelAndEffort(ctx, s, model, effort); err != nil {
+			b.logf("cursor-acp %s: re-apply model=%q effort=%q after load: %v", s.id, model, effort, err)
+		}
 	}
 	b.armIdleTimer(s)
 	b.wakeSoon()
@@ -1196,23 +1166,282 @@ func (s *cursorACPSession) applySessionMetadataLocked(modes *acpModesState, mode
 			s.mode = proto.ModePlan
 		}
 	}
-	if models != nil && models.CurrentModelID != "" && s.model == "" {
-		s.model = models.CurrentModelID
+	if models != nil {
+		if len(models.AvailableModels) > 0 {
+			s.availableModels = slices.Clone(models.AvailableModels)
+		}
+		if models.CurrentModelID != "" {
+			if s.model == "" {
+				s.model = models.CurrentModelID
+			}
+			if s.effort == "" {
+				if eff := extractBracketedCursorEffort(models.CurrentModelID); eff != "" {
+					s.effort = eff
+				}
+			}
+		}
+	}
+	if len(opts) > 0 {
+		// Reset per-model config option metadata so switching models never retains stale option IDs.
+		s.thoughtConfigID = ""
+		s.thoughtValues = nil
+		s.fastConfigID = ""
+		s.contextConfigID = ""
+		s.contextValues = nil
 	}
 	for _, opt := range opts {
 		cat := strings.ToLower(strings.TrimSpace(opt.Category))
 		id := strings.ToLower(strings.TrimSpace(opt.ID))
-		if cat == "thought_level" || id == "reasoning_effort" || id == "thinking" || id == "effort" || id == "thought_level" {
+		switch {
+		case cat == "thought_level" || id == "reasoning_effort" || id == "reasoning" || id == "thinking" || id == "effort" || id == "thought_level":
 			s.thoughtConfigID = opt.ID
-			s.thoughtValues = opt.Options
+			s.thoughtValues = slices.Clone(opt.Options)
 			if opt.CurrentValue != "" && s.effort == "" {
-				s.effort = opt.CurrentValue
+				s.effort = normalizeCursorACPEffort(opt.CurrentValue)
 			}
-		}
-		if (cat == "model" || id == "model") && opt.CurrentValue != "" && s.model == "" {
-			s.model = opt.CurrentValue
+		case cat == "model" || id == "model":
+			s.modelConfigID = opt.ID
+			s.modelValues = slices.Clone(opt.Options)
+			if opt.CurrentValue != "" && s.model == "" {
+				s.model = opt.CurrentValue
+			}
+		case id == "fast":
+			s.fastConfigID = opt.ID
+		case id == "context":
+			s.contextConfigID = opt.ID
+			s.contextValues = slices.Clone(opt.Options)
 		}
 	}
+}
+
+func normalizeCursorACPEffort(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "extra-high", "extra_high", "xhigh":
+		return "xhigh"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
+func extractBracketedCursorEffort(modelID string) string {
+	i := strings.IndexByte(modelID, '[')
+	j := strings.LastIndexByte(modelID, ']')
+	if i < 0 || j <= i {
+		return ""
+	}
+	for _, part := range strings.Split(modelID[i+1:j], ",") {
+		k, v, ok := strings.Cut(part, "=")
+		if !ok {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "reasoning_effort", "reasoning", "effort", "thought_level":
+			if norm := normalizeCursorACPEffort(v); norm != "" {
+				return norm
+			}
+		}
+	}
+	return ""
+}
+
+func matchCursorACPEffortOption(effort string, vals []acpConfigOptionValue) (string, bool) {
+	want := strings.ToLower(strings.TrimSpace(effort))
+	if want == "" {
+		return "", false
+	}
+	if len(vals) == 0 {
+		return want, true
+	}
+	candidates := []string{want}
+	switch want {
+	case "xhigh":
+		candidates = append(candidates, "extra-high", "extra_high", "max")
+	case "extra-high", "extra_high":
+		candidates = append(candidates, "xhigh", "max")
+	case "max":
+		candidates = append(candidates, "xhigh", "extra-high")
+	}
+	for _, c := range candidates {
+		for _, v := range vals {
+			if strings.EqualFold(v.Value, c) || strings.EqualFold(v.Name, c) {
+				return v.Value, true
+			}
+		}
+	}
+	return "", false
+}
+
+// resolveParameterizedCursorModel decomposes a Cursor CLI model ID (possibly suffixed with
+// effort, "-fast", or "[1m]", such as "gemini-4-neon-high", "gpt-5.5-extra-high", or
+// "gpt-6.2-sol-low-fast") against ACP's parameterized `model` config option values.
+func resolveParameterizedCursorModel(reqModel, reqEffort string, vals []acpConfigOptionValue) (baseModel, effort string, wantFast, want1M bool) {
+	effort = normalizeCursorACPEffort(reqEffort)
+	raw := strings.TrimSpace(reqModel)
+	if raw == "" {
+		return "", effort, false, false
+	}
+	if strings.HasSuffix(strings.ToLower(raw), "[1m]") {
+		want1M = true
+		raw = strings.TrimSpace(raw[:len(raw)-4])
+	}
+	findExact := func(cand string) (string, bool) {
+		for _, v := range vals {
+			if strings.EqualFold(v.Value, cand) {
+				return v.Value, true
+			}
+		}
+		return "", false
+	}
+	if exact, ok := findExact(raw); ok {
+		return exact, effort, false, want1M
+	}
+	// Strip optional "-fast" suffix (e.g. "gpt-6.2-sol-low-fast", "composer-2.5-fast").
+	trimmed := raw
+	if strings.HasSuffix(strings.ToLower(trimmed), "-fast") {
+		wantFast = true
+		trimmed = trimmed[:len(trimmed)-5]
+		if exact, ok := findExact(trimmed); ok {
+			return exact, effort, true, want1M
+		}
+	}
+	// Strip known effort suffixes (ordered longest first so "-extra-high" wins over "-high").
+	suffixes := []struct {
+		sfx string
+		eff string
+	}{
+		{"-extra-high", "xhigh"},
+		{"-extra_high", "xhigh"},
+		{"-minimal", "minimal"},
+		{"-medium", "medium"},
+		{"-xhigh", "xhigh"},
+		{"-high", "high"},
+		{"-none", "none"},
+		{"-low", "low"},
+		{"-max", "max"},
+	}
+	low := strings.ToLower(trimmed)
+	for _, s := range suffixes {
+		if strings.HasSuffix(low, s.sfx) {
+			prefix := trimmed[:len(trimmed)-len(s.sfx)]
+			if exact, ok := findExact(prefix); ok {
+				if effort == "" {
+					effort = s.eff
+				}
+				return exact, effort, wantFast, want1M
+			}
+		}
+	}
+	// Fallback: strip bracketed variant suffix if caller passed an ACP bracketed ID.
+	if i := strings.IndexByte(trimmed, '['); i > 0 {
+		if exact, ok := findExact(trimmed[:i]); ok {
+			if effort == "" {
+				effort = extractBracketedCursorEffort(trimmed)
+			}
+			return exact, effort, wantFast, want1M
+		}
+	}
+	return "", effort, wantFast, want1M
+}
+
+func (b *cursorACPBridge) setConfigOption(ctx context.Context, s *cursorACPSession, proc *cursorACPProc, uuid, configID, value string) error {
+	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	var res struct {
+		ConfigOptions []acpConfigOption `json:"configOptions"`
+	}
+	err := proc.Call(cctx, "session/set_config_option", map[string]any{
+		"sessionId": uuid,
+		"configId":  configID,
+		"value":     value,
+	}, &res)
+	cancel()
+	if err == nil && len(res.ConfigOptions) > 0 {
+		s.mu.Lock()
+		s.applySessionMetadataLocked(nil, nil, res.ConfigOptions)
+		s.mu.Unlock()
+	}
+	return err
+}
+
+func (b *cursorACPBridge) applySessionModelAndEffort(ctx context.Context, s *cursorACPSession, reqModel, reqEffort string) error {
+	reqModel = strings.TrimSpace(reqModel)
+	reqEffort = strings.TrimSpace(reqEffort)
+	if reqModel == "" && reqEffort == "" {
+		return nil
+	}
+
+	s.mu.Lock()
+	proc := s.proc
+	uuid := s.uuid
+	modelConfigID := s.modelConfigID
+	modelValues := slices.Clone(s.modelValues)
+	s.mu.Unlock()
+
+	// Parameterized ACP mode (real cursor-agent acp with _meta.parameterizedModelPicker=true):
+	// set base model via `session/set_config_option(model)`, then apply the model's thought_level,
+	// fast, and context options from the returned configOptions.
+	if proc != nil && proc.Alive() && modelConfigID != "" && len(modelValues) > 0 {
+		baseModel, eff, wantFast, want1M := resolveParameterizedCursorModel(reqModel, reqEffort, modelValues)
+		if reqModel != "" && baseModel != "" {
+			if err := b.setConfigOption(ctx, s, proc, uuid, modelConfigID, baseModel); err != nil {
+				return err
+			}
+		} else if reqModel != "" {
+			// Model wasn't in parameterized modelValues; fall back to session/set_model.
+			if err := b.applySessionModel(ctx, s, reqModel); err != nil {
+				return err
+			}
+		}
+		s.mu.Lock()
+		thoughtID := s.thoughtConfigID
+		thoughtVals := slices.Clone(s.thoughtValues)
+		fastID := s.fastConfigID
+		ctxID := s.contextConfigID
+		ctxVals := slices.Clone(s.contextValues)
+		s.mu.Unlock()
+
+		if eff != "" && thoughtID != "" {
+			if matched, ok := matchCursorACPEffortOption(eff, thoughtVals); ok {
+				if err := b.setConfigOption(ctx, s, proc, uuid, thoughtID, matched); err != nil {
+					return err
+				}
+			}
+		}
+		if wantFast && fastID != "" {
+			_ = b.setConfigOption(ctx, s, proc, uuid, fastID, "true")
+		}
+		if want1M && ctxID != "" {
+			for _, v := range ctxVals {
+				if strings.EqualFold(v.Value, "1m") {
+					_ = b.setConfigOption(ctx, s, proc, uuid, ctxID, v.Value)
+					break
+				}
+			}
+		}
+
+		s.mu.Lock()
+		if reqModel != "" {
+			s.model = reqModel
+		}
+		if eff != "" {
+			s.effort = normalizeCursorACPEffort(eff)
+		}
+		s.rev++
+		s.mu.Unlock()
+		return nil
+	}
+
+	// Legacy / non-parameterized ACP fallback (including variant-mode servers and simple fake servers).
+	if reqModel != "" {
+		if err := b.applySessionModel(ctx, s, reqModel); err != nil {
+			return err
+		}
+	}
+	if reqEffort != "" {
+		if err := b.applySessionEffort(ctx, s, reqEffort); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (b *cursorACPBridge) applySessionMode(ctx context.Context, s *cursorACPSession, mode string) error {
@@ -1225,6 +1454,7 @@ func (b *cursorACPBridge) applySessionMode(ctx context.Context, s *cursorACPSess
 	proc := s.proc
 	uuid := s.uuid
 	s.mode = mode
+	s.rev++
 	s.mu.Unlock()
 	if proc != nil && proc.Alive() {
 		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -1258,51 +1488,29 @@ func (b *cursorACPBridge) applySessionModel(ctx context.Context, s *cursorACPSes
 	}
 	s.mu.Lock()
 	s.model = model
+	s.rev++
 	s.mu.Unlock()
 	return nil
 }
 
 func (b *cursorACPBridge) applySessionEffort(ctx context.Context, s *cursorACPSession, effort string) error {
+	norm := normalizeCursorACPEffort(effort)
 	s.mu.Lock()
 	proc := s.proc
 	uuid := s.uuid
 	configID := s.thoughtConfigID
 	vals := slices.Clone(s.thoughtValues)
-	s.effort = effort
+	s.effort = norm
+	s.rev++
 	s.mu.Unlock()
 	if proc == nil || !proc.Alive() || configID == "" {
 		return nil
 	}
-	val := effort
-	if len(vals) > 0 {
-		matched := ""
-		for _, v := range vals {
-			if strings.EqualFold(v.Value, effort) || strings.EqualFold(v.Name, effort) {
-				matched = v.Value
-				break
-			}
-		}
-		if matched == "" {
-			return nil
-		}
-		val = matched
+	val, ok := matchCursorACPEffortOption(norm, vals)
+	if !ok {
+		return nil
 	}
-	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	var res struct {
-		ConfigOptions []acpConfigOption `json:"configOptions"`
-	}
-	err := proc.Call(cctx, "session/set_config_option", map[string]any{
-		"sessionId": uuid,
-		"configId":  configID,
-		"value":     val,
-	}, &res)
-	cancel()
-	if err == nil && len(res.ConfigOptions) > 0 {
-		s.mu.Lock()
-		s.applySessionMetadataLocked(nil, nil, res.ConfigOptions)
-		s.mu.Unlock()
-	}
-	return err
+	return b.setConfigOption(ctx, s, proc, uuid, configID, val)
 }
 
 func (b *cursorACPBridge) enqueuePrompt(s *cursorACPSession, text string, images []proto.Image) (queued bool, err error) {
@@ -1443,6 +1651,9 @@ func (b *cursorACPBridge) runOnePrompt(baseCtx context.Context, s *cursorACPSess
 	if len(flushed) > 0 {
 		b.pushItems(s.id, flushed, history)
 	}
+	// Always clear live streaming delta when the prompt turn ends so clients never
+	// retain stale text or a stuck "Generating…" indicator after the reply is finalized.
+	b.pushDelta(s.id, "")
 }
 
 // handleACPNotify processes incoming `session/update` notifications from cursor-agent acp.
@@ -1458,11 +1669,14 @@ func (b *cursorACPBridge) handleACPNotify(s *cursorACPSession, method string, ra
 
 	var toPush []proto.Item
 	var deltaText string
+	var sendDelta bool
+	var clearDelta bool
 	var history string
 	var needRefresh bool
 
 	s.mu.Lock()
 	loading := s.loading
+	hadText := s.curText.Len() > 0
 	switch u.SessionUpdate {
 	case "available_commands_update":
 		// Ignore: skills/slash-commands advertisement must not enter the message timeline.
@@ -1483,7 +1697,10 @@ func (b *cursorACPBridge) handleACPNotify(s *cursorACPSession, method string, ra
 			toPush = append(toPush, s.flushExceptTextLocked()...)
 			s.curText.WriteString(txt)
 			if !loading {
-				deltaText = txt
+				// Persona's session.delta protocol expects full cumulative text of the
+				// in-flight assistant message, not a single incremental chunk.
+				deltaText = s.curText.String()
+				sendDelta = true
 			}
 		}
 	case "tool_call":
@@ -1561,6 +1778,9 @@ func (b *cursorACPBridge) handleACPNotify(s *cursorACPSession, method string, ra
 			needRefresh = true
 		}
 	}
+	if hadText && s.curText.Len() == 0 && !loading {
+		clearDelta = true
+	}
 	if !loading {
 		s.updatedAt = time.Now().UTC()
 	}
@@ -1570,11 +1790,16 @@ func (b *cursorACPBridge) handleACPNotify(s *cursorACPSession, method string, ra
 	if loading {
 		return
 	}
-	if deltaText != "" {
-		b.pushDelta(s.id, deltaText)
-	}
+	// Push committed items before clearing the delta so clients transition seamlessly
+	// from streaming preview to persisted item without duplicate bubbles.
 	if len(toPush) > 0 {
 		b.pushItems(s.id, toPush, history)
+	}
+	if clearDelta && !sendDelta {
+		b.pushDelta(s.id, "")
+	}
+	if sendDelta {
+		b.pushDelta(s.id, deltaText)
 	}
 	if needRefresh {
 		b.wakeSoon()
@@ -1624,6 +1849,13 @@ func (s *cursorACPSession) lookupToolCallLocked(toolCallID string) *cursorACPToo
 func (s *cursorACPSession) appendItemLocked(it proto.Item) proto.Item {
 	s.nextSeq++
 	it.Seq = s.nextSeq
+	if it.ID == "" {
+		it.ID = fmt.Sprintf("%d#0", it.Seq)
+	}
+	if it.TS.IsZero() {
+		it.TS = time.Now().UTC()
+	}
+	s.rev++
 	s.items = append(s.items, it)
 	if it.Role == "assistant" && it.Kind == "text" && strings.TrimSpace(it.Text) != "" {
 		s.lastText = strings.TrimSpace(it.Text)
@@ -1784,13 +2016,26 @@ func (b *cursorACPBridge) onProcExit(s *cursorACPSession, _ error) {
 	s.proc = nil
 	s.lock = nil
 	s.cancelIdleTimerLocked()
+	var flushed []proto.Item
+	if !s.loading {
+		flushed = s.flushAllLocked(false)
+	}
+	history := s.historyTokenLocked()
+	wasBusy := s.busy
 	if s.busy {
 		s.busy = false
 	}
 	if s.status == proto.StatusWorking || s.status == proto.StatusBlocked {
 		s.status = proto.StatusIdle
 	}
+	s.rev++
 	s.mu.Unlock()
+	if len(flushed) > 0 {
+		b.pushItems(s.id, flushed, history)
+	}
+	if wasBusy || len(flushed) > 0 {
+		b.pushDelta(s.id, "")
+	}
 	if lock != nil {
 		lock.Release()
 	}
@@ -1851,7 +2096,7 @@ func (b *cursorACPBridge) pushItems(sessionID string, items []proto.Item, histor
 	_ = peer.Notify("session.items", map[string]any{
 		"session_id": sessionID,
 		"items":      items,
-		"from_seq":   items[0].Seq,
+		"from_seq":   max(0, items[0].Seq-1),
 		"to_seq":     items[len(items)-1].Seq,
 		"history":    history,
 	})
