@@ -66,9 +66,10 @@ internal fun filteredEffortLevels(
     effortRule: String? = null,
 ): List<String> {
     val matched = findAgentModel(modelId, models)
+    val matchedEffortOptions = matched?.effortOptions
     val base = when {
         effortRule == "none" -> emptyList()
-        matched?.effortOptions != null -> matched.effortOptions.map { it.id }
+        matchedEffortOptions != null -> matchedEffortOptions.map { it.id }
         matched != null && matched.efforts.isNotEmpty() -> matched.efforts
         effortRule == "listed" -> emptyList()
         !resolvedEfforts.isNullOrEmpty() -> resolvedEfforts
