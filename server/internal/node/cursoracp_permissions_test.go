@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func TestCursorACPAutoApproveReadOnlyAndCLIConfigRules(t *testing.T) {
@@ -491,6 +493,34 @@ func TestCursorACPRealLivePermissionsReadOnlyAndAlwaysAllow(t *testing.T) {
 		t.Fatalf("Phase 2b: userCards=%d autoAllowed=%d, want 1 / >=1", cardsAfterSecond, auto2)
 	}
 
+	// Verify live session.items has complete commands on every Bash tool_use (zero "Bash {}").
+	itemsRaw, err := nodeCall(t, n, "session.items", map[string]any{"session_id": sid, "limit": 200})
+	if err != nil {
+		t.Fatalf("live session.items: %v", err)
+	}
+	var livePage struct {
+		Items []proto.Item `json:"items"`
+	}
+	if err := json.Unmarshal(itemsRaw, &livePage); err != nil {
+		t.Fatalf("unmarshal live items: %v", err)
+	}
+	bashCount := 0
+	for _, it := range livePage.Items {
+		if it.Kind != "tool_use" || !strings.EqualFold(it.ToolName, "Bash") {
+			continue
+		}
+		bashCount++
+		var in struct {
+			Command string `json:"command"`
+		}
+		if err := json.Unmarshal(it.ToolInput, &in); err != nil || strings.TrimSpace(in.Command) == "" {
+			t.Fatalf("live Bash tool_use seq=%d id=%s has empty/invalid tool_input: %s", it.Seq, it.ID, string(it.ToolInput))
+		}
+	}
+	if bashCount < 2 {
+		t.Fatalf("expected >=2 Bash tool_use items in live session.items, got %d", bashCount)
+	}
+
 	// Verify ~/.cursor/cli-config.json permissions remained untouched.
 	afterCfg, err := os.ReadFile(cliConfigPath)
 	if err != nil {
@@ -504,3 +534,361 @@ func TestCursorACPRealLivePermissionsReadOnlyAndAlwaysAllow(t *testing.T) {
 		t.Fatalf("cli-config.json permissions mutated! before=%s after=%s", string(beforeMap["permissions"]), string(afterMap["permissions"]))
 	}
 }
+
+func cursorACPTestPeerPair(t *testing.T, onReq func(context.Context, string, json.RawMessage) (any, error), onEvt func(string, json.RawMessage)) *rpc.Peer {
+	t.Helper()
+	serverConn, clientConn := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	srv := rpc.New("srv", serverConn)
+	srv.OnRequest = onReq
+	srv.OnEvent = onEvt
+	cli := rpc.New("cli", clientConn)
+	go func() { _ = srv.Serve(ctx, serverConn) }()
+	go func() { _ = cli.Serve(ctx, clientConn) }()
+	t.Cleanup(func() {
+		cancel()
+		_ = serverConn.Close()
+		_ = clientConn.Close()
+	})
+	return cli
+}
+
+func TestCursorACPStreamingToolCallUpdatesTranscriptAndPermissionCard(t *testing.T) {
+	// Capture pushed session.items batches from handleACPNotify / handleACPPermission.
+	var mu sync.Mutex
+	type pushedBatch struct {
+		Items   []proto.Item `json:"items"`
+		FromSeq int          `json:"from_seq"`
+		ToSeq   int          `json:"to_seq"`
+		History string       `json:"history"`
+	}
+	var batches []pushedBatch
+	var askedCards []proto.Interaction
+
+	bridgePeer := cursorACPTestPeerPair(t, func(_ context.Context, method string, params json.RawMessage) (any, error) {
+		if method == "interaction.create" {
+			var p struct {
+				Interaction proto.Interaction `json:"interaction"`
+			}
+			if err := json.Unmarshal(params, &p); err != nil {
+				return nil, err
+			}
+			mu.Lock()
+			askedCards = append(askedCards, p.Interaction)
+			mu.Unlock()
+			return proto.Resolution{Allow: proto.Bool(true), Always: true}, nil
+		}
+		return nil, nil
+	}, func(method string, params json.RawMessage) {
+		if method == "session.items" {
+			var b pushedBatch
+			if json.Unmarshal(params, &b) == nil {
+				mu.Lock()
+				batches = append(batches, b)
+				mu.Unlock()
+			}
+		}
+	})
+
+	home := t.TempDir()
+	workDir := filepath.Join(home, "work")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	b := &cursorACPBridge{
+		home: home,
+		peer: bridgePeer,
+	}
+	s := &cursorACPSession{
+		id:        "cursor-cli-stream-test",
+		uuid:      "stream-test",
+		cwd:       workDir,
+		mode:      proto.ModeDefault,
+		toolCalls: make(map[string]*cursorACPToolCall),
+	}
+
+	notify := func(update map[string]any) {
+		raw, err := json.Marshal(map[string]any{
+			"sessionId": s.uuid,
+			"update":    update,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.handleACPNotify(s, "session/update", raw)
+	}
+
+	// Simulate real cursor-agent acp partialToolCall -> refreshToolCall -> in_progress -> request_permission -> completed,
+	// including embedded newline in toolCallId and multi-line SQL command.
+	callID := "call-1234-composer\nfc_abc_0"
+	partialCmd := "APP_ID=42 mycli query --region sg"
+	fullCmd := "APP_ID=42 mycli query --region sg --sql \"\nSELECT date, COUNT(*)\nFROM analytics.events\nWHERE dt = '20261208'\nGROUP BY date\n\""
+
+	// 1. Initial partialToolCall: title="Terminal", rawInput={} (must NOT emit "Bash {}"!).
+	notify(map[string]any{
+		"sessionUpdate": "tool_call",
+		"toolCallId":    callID,
+		"title":         "Terminal",
+		"kind":          "execute",
+		"status":        "pending",
+		"rawInput":      map[string]any{},
+	})
+	s.mu.Lock()
+	if len(s.items) != 0 {
+		s.mu.Unlock()
+		t.Fatalf("pending empty tool_call should be deferred, got %d items: %+v", len(s.items), s.items)
+	}
+	s.mu.Unlock()
+
+	// 2. Intermediate partialToolCall update supplies partial command.
+	notify(map[string]any{
+		"sessionUpdate": "tool_call_update",
+		"toolCallId":    callID,
+		"title":         "`" + partialCmd + "`",
+		"rawInput":      map[string]any{"command": partialCmd},
+	})
+
+	// 3. Final refreshToolCall update supplies full multi-line SQL command.
+	notify(map[string]any{
+		"sessionUpdate": "tool_call_update",
+		"toolCallId":    callID,
+		"title":         "`" + fullCmd + "`",
+		"rawInput":      map[string]any{"command": fullCmd},
+	})
+
+	// 4. toolCallStarted sets status=in_progress with empty rawInput (must NOT erase command!).
+	notify(map[string]any{
+		"sessionUpdate": "tool_call_update",
+		"toolCallId":    callID,
+		"status":        "in_progress",
+	})
+
+	// 5. session/request_permission omits rawInput and carries backticked title.
+	permParams, _ := json.Marshal(map[string]any{
+		"sessionId": s.uuid,
+		"toolCall": map[string]any{
+			"toolCallId": callID,
+			"title":      "`" + fullCmd + "`",
+			"kind":       "execute",
+			"status":     "pending",
+			"content":    []any{map[string]any{"type": "content", "content": map[string]any{"type": "text", "text": "Not in allowlist: mycli"}}},
+		},
+		"options": []any{
+			map[string]any{"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+			map[string]any{"optionId": "allow-always", "name": "Allow always", "kind": "allow_always"},
+			map[string]any{"optionId": "reject-once", "name": "Reject", "kind": "reject_once"},
+		},
+	})
+	resp, rpcErr := b.handleACPPermission(context.Background(), s, permParams)
+	if rpcErr != nil {
+		t.Fatalf("handleACPPermission: %+v", rpcErr)
+	}
+	respJSON, _ := json.Marshal(resp)
+	if !strings.Contains(string(respJSON), `"allow-once"`) {
+		t.Fatalf("handleACPPermission resp = %s, want allow-once", string(respJSON))
+	}
+
+	// 6. Completion notification appends tool_result.
+	notify(map[string]any{
+		"sessionUpdate": "tool_call_update",
+		"toolCallId":    callID,
+		"status":        "completed",
+		"rawOutput":     map[string]any{"stdout": "ok"},
+	})
+
+	// Verify permission card had complete multi-line command and computes AlwaysKeys=["tool:Bash"].
+	mu.Lock()
+	cards := slices.Clone(askedCards)
+	mu.Unlock()
+	if len(cards) != 1 {
+		t.Fatalf("askedCards = %d, want 1", len(cards))
+	}
+	var cardIn struct {
+		Command string `json:"command"`
+	}
+	if err := json.Unmarshal(cards[0].ToolInput, &cardIn); err != nil || cardIn.Command != fullCmd {
+		t.Fatalf("card tool_input = %s, want command=%q", string(cards[0].ToolInput), fullCmd)
+	}
+	if cards[0].Summary != fullCmd {
+		t.Fatalf("card summary = %q, want %q", cards[0].Summary, fullCmd)
+	}
+	if gotKeys := cursorACPAlwaysKeys(cards[0].ToolName, cards[0].ToolInput, workDir, home, ""); !slices.Equal(gotKeys, []string{"tool:Bash"}) {
+		t.Fatalf("cursorACPAlwaysKeys = %v, want [tool:Bash]", gotKeys)
+	}
+
+	// Verify session transcript has [tool_use(fullCmd), tool_result("ok")] and ZERO empty Bash {}.
+	s.mu.Lock()
+	items := slices.Clone(s.items)
+	s.mu.Unlock()
+	if len(items) != 2 {
+		t.Fatalf("s.items len = %d, want 2: %+v", len(items), items)
+	}
+	if items[0].Kind != "tool_use" || items[0].ToolName != "Bash" {
+		t.Fatalf("items[0] = %+v, want tool_use Bash", items[0])
+	}
+	var itemIn struct {
+		Command string `json:"command"`
+	}
+	if err := json.Unmarshal(items[0].ToolInput, &itemIn); err != nil || itemIn.Command != fullCmd {
+		t.Fatalf("items[0].ToolInput = %s, want command=%q", string(items[0].ToolInput), fullCmd)
+	}
+	if items[1].Kind != "tool_result" || items[1].Text != "ok" {
+		t.Fatalf("items[1] = %+v, want tool_result ok", items[1])
+	}
+
+	// Verify pushed session.items never pushed an empty Bash {} and did push an in-place update
+	// with matching ID/Seq and from_seq == to_seq == item.Seq.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(batches)
+		mu.Unlock()
+		if n >= 3 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	gotBatches := slices.Clone(batches)
+	mu.Unlock()
+	sawFullUpdate := false
+	for _, batch := range gotBatches {
+		for _, it := range batch.Items {
+			if it.Kind == "tool_use" && it.ToolName == "Bash" {
+				var in struct {
+					Command string `json:"command"`
+				}
+				if err := json.Unmarshal(it.ToolInput, &in); err != nil || strings.TrimSpace(in.Command) == "" {
+					t.Fatalf("pushed empty Bash tool_use batch: %+v", batch)
+				}
+				if in.Command == fullCmd && it.ID == items[0].ID && batch.FromSeq == it.Seq && batch.ToSeq == it.Seq {
+					sawFullUpdate = true
+				}
+			}
+		}
+	}
+	if !sawFullUpdate {
+		t.Fatalf("expected in-place session.items update with full command and from_seq==to_seq==%d, got batches=%+v", items[0].Seq, gotBatches)
+	}
+
+	// Also verify Read tool_call with empty rawInput followed by tool_call_update materializes with file_path.
+	readID := "call-read-1"
+	notify(map[string]any{
+		"sessionUpdate": "tool_call",
+		"toolCallId":    readID,
+		"title":         "Read File",
+		"kind":          "read",
+		"status":        "pending",
+		"rawInput":      map[string]any{},
+	})
+	notify(map[string]any{
+		"sessionUpdate": "tool_call_update",
+		"toolCallId":    readID,
+		"title":         "Read README.md",
+		"rawInput":      map[string]any{"path": filepath.Join(workDir, "README.md")},
+	})
+	s.mu.Lock()
+	last := s.items[len(s.items)-1]
+	s.mu.Unlock()
+	if last.Kind != "tool_use" || last.ToolName != "Read" || !strings.Contains(string(last.ToolInput), "README.md") {
+		t.Fatalf("streamed Read tool_use = %+v (%s), want Read with file_path", last, string(last.ToolInput))
+	}
+}
+
+func TestCursorACPPermissionBeforeUpdateBackfillsTranscriptAndPrefersFullTitle(t *testing.T) {
+	home := t.TempDir()
+	workDir := filepath.Join(home, "work")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unit check: when cached rawInput only has a partial streamed prefix from partialToolCall,
+	// session/request_permission's backticked title (which carries formatOperation's full command,
+	// including escaped backticks) must win over the partial prefix.
+	fullCmd := "echo `date` && mycli query --sql \"\nSELECT 1\n\""
+	escapedTitle := "`" + strings.ReplaceAll(fullCmd, "`", "\\`") + "`"
+	cached := &cursorACPToolCall{
+		ToolCallID: "call-race-1",
+		Title:      "`echo `date``",
+		Kind:       "execute",
+		RawInput:   json.RawMessage(`{"command":"echo ` + "`date`" + `"}`),
+		ItemIndex:  -1,
+	}
+	toolName, toolInput, summary, alwaysLabel := cursorACPMapTool(acpPermissionToolCall{
+		ToolCallID: "call-race-1",
+		Title:      escapedTitle,
+		Kind:       "execute",
+	}, cached)
+	if toolName != "Bash" || summary != fullCmd || alwaysLabel == "" {
+		t.Fatalf("cursorACPMapTool = (%q, %s, %q, %q), want Bash + full command", toolName, string(toolInput), summary, alwaysLabel)
+	}
+	var parsed struct {
+		Command string `json:"command"`
+	}
+	if err := json.Unmarshal(toolInput, &parsed); err != nil || parsed.Command != fullCmd {
+		t.Fatalf("toolInput = %s, want command=%q", string(toolInput), fullCmd)
+	}
+	if got := cursorACPAlwaysKeys(toolName, toolInput, workDir, home, ""); !slices.Equal(got, []string{"tool:Bash"}) {
+		t.Fatalf("AlwaysKeys = %v, want [tool:Bash]", got)
+	}
+
+	// Also verify when tool_call was deferred (rawInput: {}) and permission arrives first,
+	// handleACPPermission materializes the tool_use item with the full command immediately.
+	bridgePeer := cursorACPTestPeerPair(t, func(_ context.Context, method string, params json.RawMessage) (any, error) {
+		if method == "interaction.create" {
+			return proto.Resolution{Allow: proto.Bool(true)}, nil
+		}
+		return nil, nil
+	}, nil)
+
+	b := &cursorACPBridge{home: home, peer: bridgePeer}
+	s := &cursorACPSession{
+		id:        "cursor-cli-race-test",
+		uuid:      "race-test",
+		cwd:       workDir,
+		mode:      proto.ModeDefault,
+		toolCalls: make(map[string]*cursorACPToolCall),
+	}
+	rawTC, _ := json.Marshal(map[string]any{
+		"sessionId": s.uuid,
+		"update": map[string]any{
+			"sessionUpdate": "tool_call",
+			"toolCallId":    "call-race-2",
+			"title":         "Terminal",
+			"kind":          "execute",
+			"status":        "pending",
+			"rawInput":      map[string]any{},
+		},
+	})
+	b.handleACPNotify(s, "session/update", rawTC)
+
+	permParams, _ := json.Marshal(map[string]any{
+		"sessionId": s.uuid,
+		"toolCall": map[string]any{
+			"toolCallId": "call-race-2",
+			"title":      escapedTitle,
+			"kind":       "execute",
+			"status":     "pending",
+		},
+		"options": []any{
+			map[string]any{"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+		},
+	})
+	if _, rpcErr := b.handleACPPermission(context.Background(), s, permParams); rpcErr != nil {
+		t.Fatalf("handleACPPermission: %+v", rpcErr)
+	}
+	s.mu.Lock()
+	gotItems := slices.Clone(s.items)
+	s.mu.Unlock()
+	if len(gotItems) != 1 || gotItems[0].ToolName != "Bash" {
+		t.Fatalf("expected 1 materialized Bash item, got %+v", gotItems)
+	}
+	var gotIn struct {
+		Command string `json:"command"`
+	}
+	if err := json.Unmarshal(gotItems[0].ToolInput, &gotIn); err != nil || gotIn.Command != fullCmd {
+		t.Fatalf("materialized tool_input = %s, want %q", string(gotItems[0].ToolInput), fullCmd)
+	}
+}
+

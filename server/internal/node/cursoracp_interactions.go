@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -8,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -17,9 +19,10 @@ const cursorACPAskQuestionSkipID = "__ask_question_skip__"
 
 // cursorACPToolCall tracks the latest metadata observed in `tool_call` and
 // `tool_call_update` notifications for a toolCallId. Because Cursor ACP's
-// `session/request_permission` payload omits `rawInput`, we look up the
-// preceding tool_call / tool_call_update record here to recover the exact
-// unescaped command or file path.
+// `session/request_permission` payload omits `rawInput` and live streaming
+// sends an initial empty `tool_call` before `tool_call_update` supplies the
+// arguments, we retain both metadata and the index of the emitted `tool_use`
+// item so later updates refine the transcript in place.
 type cursorACPToolCall struct {
 	ToolCallID string
 	Title      string
@@ -27,6 +30,7 @@ type cursorACPToolCall struct {
 	Status     string
 	RawInput   json.RawMessage
 	Locations  []acpLocation
+	ItemIndex  int
 }
 
 // cleanCursorACPToolCallID strips line breaks from toolCallId (some models emit
@@ -138,20 +142,26 @@ func cursorACPMapTool(tc acpPermissionToolCall, cached *cursorACPToolCall) (tool
 	kind := strings.ToLower(strings.TrimSpace(tc.Kind))
 	title := strings.TrimSpace(tc.Title)
 	var rawInput json.RawMessage
+	rawInputFromTC := false
 	var locs []acpLocation
 	if cached != nil {
 		if kind == "" {
 			kind = strings.ToLower(strings.TrimSpace(cached.Kind))
 		}
-		if title == "" {
+		if title == "" || (cursorACPIsGenericToolTitle(title) && strings.TrimSpace(cached.Title) != "" && !cursorACPIsGenericToolTitle(cached.Title)) {
 			title = strings.TrimSpace(cached.Title)
 		}
-		if len(cached.RawInput) > 0 {
+		if cursorACPHasMeaningfulInput(cached.RawInput) {
+			rawInput = cached.RawInput
+		} else if len(cached.RawInput) > 0 {
 			rawInput = cached.RawInput
 		}
 		locs = cached.Locations
 	}
-	if len(tc.RawInput) > 0 {
+	if cursorACPHasMeaningfulInput(tc.RawInput) {
+		rawInput = tc.RawInput
+		rawInputFromTC = true
+	} else if len(rawInput) == 0 && len(tc.RawInput) > 0 {
 		rawInput = tc.RawInput
 	}
 	if len(tc.Locations) > 0 {
@@ -166,7 +176,7 @@ func cursorACPMapTool(tc acpPermissionToolCall, cached *cursorACPToolCall) (tool
 
 	switch kind {
 	case "execute":
-		cmd := cursorACPExtractCommand(rawInput, title, tc.Content)
+		cmd := cursorACPResolveCommand(rawInput, rawInputFromTC, title, tc.Content)
 		toolName = "Bash"
 		if cmd != "" {
 			toolInput, _ = json.Marshal(map[string]string{"command": cmd})
@@ -243,27 +253,122 @@ func rawInputOrEmpty(raw json.RawMessage) json.RawMessage {
 	return json.RawMessage(`{}`)
 }
 
-func cursorACPExtractCommand(rawInput json.RawMessage, title string, content []acpContentBlock) string {
-	if len(rawInput) > 0 {
-		var m map[string]any
-		if json.Unmarshal(rawInput, &m) == nil {
-			for _, k := range []string{"command", "cmd", "script"} {
-				if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
-					return strings.TrimSpace(v)
+func cursorACPHasMeaningfulInput(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("{}")) {
+		return false
+	}
+	var m map[string]any
+	if json.Unmarshal(trimmed, &m) == nil {
+		for _, v := range m {
+			switch x := v.(type) {
+			case nil:
+			case string:
+				if strings.TrimSpace(x) != "" {
+					return true
 				}
+			case []any:
+				if len(x) > 0 {
+					return true
+				}
+			case map[string]any:
+				if len(x) > 0 {
+					return true
+				}
+			default:
+				return true
+			}
+		}
+		return false
+	}
+	return json.Valid(trimmed)
+}
+
+func cursorACPExpectsToolInput(kind string) bool {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "execute", "edit", "delete", "read", "search", "fetch":
+		return true
+	default:
+		return false
+	}
+}
+
+func cursorACPIsGenericToolTitle(title string) bool {
+	switch strings.TrimSpace(title) {
+	case "Terminal", "Shell", "Bash", "Read File", "Edit File", "Delete File", "Codebase Search", "grep", "Find", "Fetch":
+		return true
+	default:
+		return false
+	}
+}
+
+func cursorACPResolveCommand(rawInput json.RawMessage, rawInputFromTC bool, title string, content []acpContentBlock) string {
+	rawCmd := cursorACPExtractCommandFromRawInput(rawInput)
+	titleCmd := cursorACPExtractCommandFromTitle(title)
+	if rawInputFromTC && rawCmd != "" {
+		return rawCmd
+	}
+	if rawCmd != "" {
+		// In session/request_permission, rawInput comes only from cached partialToolCall
+		// metadata while title carries formatOperation's exact finalized command. Prefer
+		// title when it extends a partial streamed prefix from cached rawInput.
+		if !rawInputFromTC && titleCmd != "" && len(titleCmd) > len(rawCmd) && strings.HasPrefix(titleCmd, rawCmd) {
+			return titleCmd
+		}
+		return rawCmd
+	}
+	if titleCmd != "" {
+		return titleCmd
+	}
+	return cursorACPExtractCommandFromContent(content)
+}
+
+func cursorACPExtractCommand(rawInput json.RawMessage, title string, content []acpContentBlock) string {
+	return cursorACPResolveCommand(rawInput, true, title, content)
+}
+
+func cursorACPExtractCommandFromRawInput(rawInput json.RawMessage) string {
+	if len(rawInput) == 0 {
+		return ""
+	}
+	var m map[string]any
+	if json.Unmarshal(rawInput, &m) == nil {
+		for _, k := range []string{"command", "cmd", "script", "commandLine", "shellCommand"} {
+			if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v)
 			}
 		}
 	}
-	// Fallback 1: unquote backticked title like "`rm -rf /tmp/foo`".
+	return ""
+}
+
+func cursorACPExtractCommandFromTitle(title string) string {
 	t := strings.TrimSpace(title)
+	if t == "" || cursorACPIsGenericToolTitle(t) {
+		return ""
+	}
+	if len(t) >= 6 && strings.HasPrefix(t, "```") && strings.HasSuffix(t, "```") {
+		inner := strings.TrimPrefix(t, "```")
+		inner = strings.TrimSuffix(inner, "```")
+		if nl := strings.IndexByte(inner, '\n'); nl >= 0 && !strings.ContainsAny(inner[:nl], " \t") {
+			inner = inner[nl+1:]
+		}
+		if s := strings.TrimSpace(inner); s != "" {
+			return s
+		}
+	}
+	// Unquote backticked title like "`rm -rf /tmp/foo`".
 	if len(t) >= 2 && strings.HasPrefix(t, "`") && strings.HasSuffix(t, "`") {
 		inner := t[1 : len(t)-1]
 		inner = strings.ReplaceAll(inner, "\\`", "`")
-		if strings.TrimSpace(inner) != "" {
-			return strings.TrimSpace(inner)
+		if s := strings.TrimSpace(inner); s != "" {
+			return s
 		}
 	}
-	// Fallback 2: content text "Not in allowlist: <cmd>" or raw text.
+	return ""
+}
+
+func cursorACPExtractCommandFromContent(content []acpContentBlock) string {
 	for _, c := range content {
 		txt := cursorACPBlockText(c)
 		if rest, ok := strings.CutPrefix(txt, "Not in allowlist:"); ok {
@@ -364,13 +469,52 @@ func (b *cursorACPBridge) handleACPPermission(ctx context.Context, s *cursorACPS
 	allowOnceID := findACPOptionID(p.Options, "allow-once", "allow_once")
 	rejectOnceID := findACPOptionID(p.Options, "reject-once", "reject_once")
 
+	var toPush []proto.Item
+	var toUpdate []proto.Item
+	var clearDelta bool
+	var history string
+
 	s.mu.Lock()
 	mode := s.mode
 	cwd := s.cwd
 	cached := s.lookupToolCallLocked(p.ToolCall.ToolCallID)
+	toolName, toolInput, summary, alwaysLabel := cursorACPMapTool(p.ToolCall, cached)
+	if tc := s.getToolCallLocked(p.ToolCall.ToolCallID); tc != nil {
+		if strings.TrimSpace(p.ToolCall.Title) != "" && (!cursorACPIsGenericToolTitle(p.ToolCall.Title) || strings.TrimSpace(tc.Title) == "") {
+			tc.Title = p.ToolCall.Title
+		}
+		if cursorACPHasMeaningfulInput(toolInput) {
+			tc.RawInput = slices.Clone(toolInput)
+		}
+		if !s.loading {
+			hadText := s.curText.Len() > 0
+			flushed, item, updated, appended := s.syncToolCallItemLocked(tc, p.ToolCall, true)
+			if len(flushed) > 0 {
+				toPush = append(toPush, flushed...)
+			}
+			if appended {
+				toPush = append(toPush, item)
+			}
+			if updated {
+				toUpdate = append(toUpdate, item)
+			}
+			if hadText && s.curText.Len() == 0 {
+				clearDelta = true
+			}
+			history = s.historyTokenLocked()
+		}
+	}
 	s.mu.Unlock()
 
-	toolName, toolInput, summary, alwaysLabel := cursorACPMapTool(p.ToolCall, cached)
+	for _, it := range toUpdate {
+		b.pushItemUpdate(s.id, it, history)
+	}
+	if len(toPush) > 0 {
+		b.pushItems(s.id, toPush, history)
+	}
+	if clearDelta {
+		b.pushDelta(s.id, "")
+	}
 
 	// Auto-approve with allow-once (NEVER allow-always so ~/.cursor/cli-config.json is never mutated)
 	// when allowed by permission mode, user's read-only ~/.cursor/cli-config.json rules, or safe read-only defaults.

@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -1726,6 +1727,7 @@ func (b *cursorACPBridge) handleACPNotify(s *cursorACPSession, method string, ra
 	u := p.Update
 
 	var toPush []proto.Item
+	var toUpdate []proto.Item
 	var deltaText string
 	var sendDelta bool
 	var clearDelta bool
@@ -1762,38 +1764,60 @@ func (b *cursorACPBridge) handleACPNotify(s *cursorACPSession, method string, ra
 			}
 		}
 	case "tool_call":
-		toPush = append(toPush, s.flushAllLocked(false)...)
 		tc := s.upsertToolCallLocked(u)
-		toolName, toolInput, _, _ := cursorACPMapTool(acpPermissionToolCall{
+		status := strings.ToLower(strings.TrimSpace(u.Status))
+		incoming := acpPermissionToolCall{
 			ToolCallID: u.ToolCallID,
 			Title:      u.Title,
 			Kind:       u.Kind,
 			Status:     u.Status,
 			RawInput:   u.RawInput,
 			Locations:  u.Locations,
-		}, tc)
-		it := s.appendItemLocked(proto.Item{
-			Role:      "assistant",
-			Kind:      "tool_use",
-			ToolUseID: cleanCursorACPToolCallID(u.ToolCallID),
-			ToolName:  toolName,
-			ToolInput: toolInput,
-		})
-		toPush = append(toPush, it)
+		}
+		forceAppend := loading || (status != "" && status != "pending")
+		flushed, it, updated, appended := s.syncToolCallItemLocked(tc, incoming, forceAppend)
+		if len(flushed) > 0 {
+			toPush = append(toPush, flushed...)
+		}
+		if appended {
+			toPush = append(toPush, it)
+		}
+		if updated {
+			toUpdate = append(toUpdate, it)
+		}
 	case "tool_call_update":
-		s.upsertToolCallLocked(u)
+		tc := s.upsertToolCallLocked(u)
 		status := strings.ToLower(strings.TrimSpace(u.Status))
+		incoming := acpPermissionToolCall{
+			ToolCallID: u.ToolCallID,
+			Title:      u.Title,
+			Kind:       u.Kind,
+			Status:     u.Status,
+			RawInput:   u.RawInput,
+			Locations:  u.Locations,
+		}
+		forceAppend := status == "in_progress" || status == "completed" || status == "failed"
+		flushed, it, updated, appended := s.syncToolCallItemLocked(tc, incoming, forceAppend)
+		if len(flushed) > 0 {
+			toPush = append(toPush, flushed...)
+		}
+		if appended {
+			toPush = append(toPush, it)
+		}
+		if updated {
+			toUpdate = append(toUpdate, it)
+		}
 		if status == "completed" || status == "failed" {
 			toPush = append(toPush, s.flushAllLocked(false)...)
 			outText := extractACPToolResultText(u.RawOutput, u.Content)
-			it := s.appendItemLocked(proto.Item{
+			resItem := s.appendItemLocked(proto.Item{
 				Role:      "user",
 				Kind:      "tool_result",
 				ToolUseID: cleanCursorACPToolCallID(u.ToolCallID),
 				Text:      outText,
 				IsError:   status == "failed",
 			})
-			toPush = append(toPush, it)
+			toPush = append(toPush, resItem)
 		}
 	case "plan":
 		if len(u.Entries) > 0 {
@@ -1848,8 +1872,11 @@ func (b *cursorACPBridge) handleACPNotify(s *cursorACPSession, method string, ra
 	if loading {
 		return
 	}
-	// Push committed items before clearing the delta so clients transition seamlessly
+	// Push updated/committed items before clearing the delta so clients transition seamlessly
 	// from streaming preview to persisted item without duplicate bubbles.
+	for _, it := range toUpdate {
+		b.pushItemUpdate(s.id, it, history)
+	}
 	if len(toPush) > 0 {
 		b.pushItems(s.id, toPush, history)
 	}
@@ -1864,16 +1891,21 @@ func (b *cursorACPBridge) handleACPNotify(s *cursorACPSession, method string, ra
 	}
 }
 
+func cursorACPToolCallKey(toolCallID string) string {
+	return cmp.Or(cleanCursorACPToolCallID(toolCallID), toolCallID)
+}
+
 func (s *cursorACPSession) upsertToolCallLocked(u acpSessionUpdate) *cursorACPToolCall {
 	if s.toolCalls == nil {
 		s.toolCalls = make(map[string]*cursorACPToolCall)
 	}
-	tc := s.toolCalls[u.ToolCallID]
+	key := cursorACPToolCallKey(u.ToolCallID)
+	tc := s.toolCalls[key]
 	if tc == nil {
-		tc = &cursorACPToolCall{ToolCallID: u.ToolCallID}
-		s.toolCalls[u.ToolCallID] = tc
+		tc = &cursorACPToolCall{ToolCallID: u.ToolCallID, ItemIndex: -1}
+		s.toolCalls[key] = tc
 	}
-	if u.Title != "" {
+	if strings.TrimSpace(u.Title) != "" && (!cursorACPIsGenericToolTitle(u.Title) || strings.TrimSpace(tc.Title) == "") {
 		tc.Title = u.Title
 	}
 	if u.Kind != "" {
@@ -1882,7 +1914,9 @@ func (s *cursorACPSession) upsertToolCallLocked(u acpSessionUpdate) *cursorACPTo
 	if u.Status != "" {
 		tc.Status = u.Status
 	}
-	if len(u.RawInput) > 0 && string(u.RawInput) != "null" && string(u.RawInput) != "{}" {
+	if cursorACPHasMeaningfulInput(u.RawInput) {
+		tc.RawInput = slices.Clone(u.RawInput)
+	} else if len(tc.RawInput) == 0 && len(u.RawInput) > 0 && string(bytes.TrimSpace(u.RawInput)) != "null" && string(bytes.TrimSpace(u.RawInput)) != "{}" {
 		tc.RawInput = slices.Clone(u.RawInput)
 	}
 	if len(u.Locations) > 0 {
@@ -1891,17 +1925,69 @@ func (s *cursorACPSession) upsertToolCallLocked(u acpSessionUpdate) *cursorACPTo
 	return tc
 }
 
-func (s *cursorACPSession) lookupToolCallLocked(toolCallID string) *cursorACPToolCall {
+func (s *cursorACPSession) getToolCallLocked(toolCallID string) *cursorACPToolCall {
 	if s.toolCalls == nil {
 		return nil
 	}
-	if tc := s.toolCalls[toolCallID]; tc != nil {
-		cp := *tc
-		cp.RawInput = slices.Clone(tc.RawInput)
-		cp.Locations = slices.Clone(tc.Locations)
-		return &cp
+	return s.toolCalls[cursorACPToolCallKey(toolCallID)]
+}
+
+func (s *cursorACPSession) lookupToolCallLocked(toolCallID string) *cursorACPToolCall {
+	tc := s.getToolCallLocked(toolCallID)
+	if tc == nil {
+		return nil
 	}
-	return nil
+	cp := *tc
+	cp.RawInput = slices.Clone(tc.RawInput)
+	cp.Locations = slices.Clone(tc.Locations)
+	return &cp
+}
+
+// syncToolCallItemLocked materializes a deferred tool_use item once meaningful
+// input (or a non-pending transition / permission request) arrives, and updates
+// an already-emitted tool_use item in place whenever a subsequent
+// tool_call_update or permission request refines its ToolName or ToolInput.
+func (s *cursorACPSession) syncToolCallItemLocked(tc *cursorACPToolCall, incoming acpPermissionToolCall, forceAppend bool) (flushed []proto.Item, item proto.Item, updated, appended bool) {
+	if tc == nil {
+		return nil, proto.Item{}, false, false
+	}
+	toolName, toolInput, _, _ := cursorACPMapTool(incoming, tc)
+	hasInput := cursorACPHasMeaningfulInput(toolInput)
+
+	if tc.ItemIndex >= 0 && tc.ItemIndex < len(s.items) {
+		cur := &s.items[tc.ItemIndex]
+		nextName := cur.ToolName
+		if toolName != "" {
+			nextName = toolName
+		}
+		nextInput := cur.ToolInput
+		if hasInput {
+			nextInput = slices.Clone(toolInput)
+		} else if !cursorACPHasMeaningfulInput(cur.ToolInput) && len(toolInput) > 0 {
+			nextInput = slices.Clone(toolInput)
+		}
+		if nextName != cur.ToolName || !bytes.Equal(cur.ToolInput, nextInput) {
+			cur.ToolName = nextName
+			cur.ToolInput = nextInput
+			s.rev++
+			return nil, *cur, true, false
+		}
+		return nil, proto.Item{}, false, false
+	}
+
+	if !forceAppend && !s.loading && !hasInput && cursorACPExpectsToolInput(tc.Kind) {
+		return nil, proto.Item{}, false, false
+	}
+	flushed = s.flushAllLocked(false)
+	it := s.appendItemLocked(proto.Item{
+		Role:      "assistant",
+		Kind:      "tool_use",
+		ToolUseID: cleanCursorACPToolCallID(tc.ToolCallID),
+		ToolName:  toolName,
+		ToolInput: toolInput,
+	})
+	tc.ItemIndex = len(s.items) - 1
+	return flushed, it, false, true
 }
 
 func (s *cursorACPSession) appendItemLocked(it proto.Item) proto.Item {
@@ -2156,6 +2242,25 @@ func (b *cursorACPBridge) pushItems(sessionID string, items []proto.Item, histor
 		"items":      items,
 		"from_seq":   max(0, items[0].Seq-1),
 		"to_seq":     items[len(items)-1].Seq,
+		"history":    history,
+	})
+}
+
+func (b *cursorACPBridge) pushItemUpdate(sessionID string, item proto.Item, history string) {
+	if item.Seq <= 0 {
+		return
+	}
+	b.mu.Lock()
+	peer := b.peer
+	b.mu.Unlock()
+	if peer == nil {
+		return
+	}
+	_ = peer.Notify("session.items", map[string]any{
+		"session_id": sessionID,
+		"items":      []proto.Item{item},
+		"from_seq":   item.Seq,
+		"to_seq":     item.Seq,
 		"history":    history,
 	})
 }
