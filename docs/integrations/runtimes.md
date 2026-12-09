@@ -601,6 +601,7 @@ end to end in `integrations/dsh/e2e/assistant.mjs`.
 | Antigravity Desktop (`antigravity-desktop`) | `integrations/antigravity/desktop.mjs`: embedded `persona-antigravity-runtime` desktop companion, auto-supervised on macOS by `personad` via `server/internal/node/agydesktopbridge.go` while Antigravity Desktop is running and no external desktop companion is connected | "Antigravity Desktop (macOS)" below |
 | Managed Agents (`managed-agents`, configurable) | `integrations/managed-agents/companion.mjs`: standalone companion for Volcengine Ark Managed Agents and compatible endpoints (cloud or self-hosted, the user's own key); reads sessions over the REST API, sends, interrupts, starts, and answers tool confirmations and question / plan tools on the phone; `--listen` makes it a daemon | `docs/integrations/managed-agents.md` |
 | Cursor CLI (`cursor-cli`) | Built into the node (`server/internal/node/cursor_history.go`) once Cursor is switched on for the computer; `integrations/cursor-cli/companion.mjs` remains the optional companion that adds Herdr Core follow-ups | [Cursor CLI history](#cursor-cli-history) |
+| Cursor ACP (`cursor-acp`) | Built into `RuntimeHost` (`server/internal/node/cursoracp_bridge.go`) over `net.Pipe()`; default start path for Persona-started Cursor sessions via `cursor-agent acp`, with on-demand `session/load` recovery, hub-side `KeepAlways` approvals, plan cards, and question cards | [Cursor ACP](#cursor-acp) |
 | echo (example) | `integrations/runtime-sdk/examples/echo-runtime.mjs` (with `--listen <port>` it's a daemon) | "Minimal example" in this doc, `docs/integrations/daemons.md` |
 
 ### Separate task follow-up instructions
@@ -629,6 +630,47 @@ says that none was detected. `assistant_supervision_account` distinguishes an en
 system instructions are supported but not enabled for the current account; runtimes must use
 that code only after an authoritative account rejection, never infer it from a generic failure.
 Its translated explanation asks the owner to enable the account feature with the engine provider.
+
+### Cursor ACP
+
+Persona-started Cursor sessions default to Cursor's stdio Agent Client Protocol (`cursor-agent acp`)
+through an in-process `RuntimeHost` bridge connected over `net.Pipe()`
+(`server/internal/node/cursoracp_bridge.go`, `cursoracp_protocol.go`, `cursoracp_history.go`,
+`cursoracp_interactions.go`, `cursoracp_route.go`). Manually opened terminal Cursor sessions continue
+to use terminal panes, hooks, and the disk history reader below.
+
+- **Routing, switch, and fallback.** Ordinary new Cursor starts (`session.start`) route to `cursor-acp`
+  by default. Starting Cursor inside an existing terminal pane (`in_pane` or `adoptedPane`) always stays
+  in that terminal. Set `node.configure {"cursor_acp": false}`, `PERSONA_CURSOR_ACP=0`, or create
+  `cursor-acp.off` in the node directory to fall back all new Cursor starts to terminal mode. Automatic
+  fallback to terminal occurs only when the `acp` subcommand is missing or `initialize` handshake fails
+  and a local terminal engine is available; authentication errors (`-32000`, prompting
+  `cursor-agent login`) and environments without a terminal engine return explicit errors directly.
+- **Process isolation and recovery.** Each active session runs its own `cursor-agent [--model <id>] acp`
+  subprocess with `cmd.Dir = cwd` and strips terminal pane variables (`HERDR_PANE_ID`, `HC_TERMINAL_ID`,
+  `TMUX_PANE`) so user hooks in `~/.cursor/hooks.json` never mis-associate ACP turns with a pane.
+  `initialize` sends `clientCapabilities._meta.parameterizedModelPicker: true`. Startup passes `--model`;
+  mid-session switches call `session/set_model`, `session/set_mode`, and `session/set_config_option`.
+  Idle workers with no active turn or pending interaction are reclaimed after 5 minutes and transparently
+  reloaded on demand via `session/load`.
+- **Storage, history, and concurrency guards.** The bridge scans
+  `<cursorRoot>/acp-sessions/<uuid>/{meta.json,store.db}` (honoring `PERSONA_CURSOR_HOME`) under session
+  ids `cursor-cli-<uuid>` and answers `sessions.history` across all ages. An in-process per-session gate,
+  an advisory lock on `.persona-acp.lock`, and an open-file check on `store.db` prevent two processes
+  from opening the same ACP session simultaneously.
+- **Approvals, plans, and questions.**
+  - `session/request_permission` recovers the full unescaped command or path from the preceding
+    `tool_call` / `tool_call_update` event for the same `toolCallId` (with sanitized IDs and title/diff
+    fallbacks). The runtime declares `caps.keep_always: true`, and `Node.runtimeAlwaysKeys` assigns
+    scoped session keys (`cursor-command:<cmd>`, `cursor-edit:<path>`, `cursor-read:<path>`,
+    `cursor-delete:<path>`, `cursor-tool:<tool>`). The bridge **always** answers Cursor with `allow-once`
+    — never `allow-always` — so `~/.cursor/cli-config.json` is never modified while the hub remembers
+    session-scoped "Always allow" grants and auto-approves matching requests. Denials answer
+    `reject-once` and forward any user explanation back to the Agent in a follow-up prompt.
+  - `_cursor/create_plan` (and `cursor/create_plan`) renders a `proto.IxPlan` confirmation card,
+    replying `accepted` (with post-plan mode switching) or `rejected` with the user's feedback.
+  - `_cursor/ask_question` (and `cursor/ask_question`) renders a `proto.IxQuestion` card; the bridge
+    also handles Cursor's `session/request_permission` fallback carrying `__ask_question_skip__`.
 
 ### Cursor CLI history
 

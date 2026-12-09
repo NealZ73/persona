@@ -1,0 +1,1955 @@
+package node
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
+)
+
+// In-process RuntimeHost bridge for Cursor ACP (`cursor-agent acp`).
+// Connects to RuntimeHost over net.Pipe() (like orcabridge.go / t3codebridge.go),
+// scans ~/.cursor/acp-sessions/ for persisted ACP sessions, manages one subprocess
+// per active session with cmd.Dir = cwd, reclaims idle workers after 5 minutes,
+// and reloads sessions on demand via `session/load`.
+
+var (
+	cursorACPScanEvery     = 15 * time.Second
+	cursorACPBridgeRestart = 2 * time.Second
+	cursorACPIdleTimeout   = 5 * time.Minute
+	cursorACPAskTimeout    = 30 * time.Minute
+)
+
+var cursorACPPermissionModes = proto.PermissionModeSetOf(
+	proto.ModeDefault,
+	"acceptEdits",
+	proto.ModePlan,
+	proto.ModeBypass,
+)
+
+// cursorACPBridgeState is the RuntimeHost-owned lifecycle wrapper for the built-in Cursor ACP bridge.
+type cursorACPBridgeState struct {
+	mu       sync.Mutex
+	cancel   context.CancelFunc
+	done     chan struct{}
+	instance string
+}
+
+func (rh *RuntimeHost) setCursorACPBridge(on bool) {
+	if !on {
+		rh.stopCursorACPBridge("cursor ACP bridge disabled")
+		return
+	}
+	b := &rh.cursorACP
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cancel != nil {
+		return
+	}
+	base := rh.ctx
+	if base == nil {
+		base = context.Background()
+	}
+	ctx, cancel := context.WithCancel(base)
+	b.cancel, b.done = cancel, make(chan struct{})
+	go rh.cursorACPBridgeLoop(ctx, b.done)
+}
+
+func (rh *RuntimeHost) stopCursorACPBridge(reason string) {
+	b := &rh.cursorACP
+	b.mu.Lock()
+	if b.cancel == nil {
+		b.mu.Unlock()
+		return
+	}
+	b.cancel()
+	b.cancel = nil
+	done := b.done
+	b.mu.Unlock()
+	<-done
+	if reason != "" && rh.logger != nil {
+		rh.logger.Printf("cursor-acp bridge: stopped (%s)", reason)
+	}
+}
+
+func (rh *RuntimeHost) cursorACPBridgeLoop(ctx context.Context, done chan struct{}) {
+	defer close(done)
+	for ctx.Err() == nil {
+		err := rh.runCursorACPBridge(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		if rh.logger != nil {
+			rh.logger.Printf("cursor-acp bridge: %v (restarting in %s)", err, cursorACPBridgeRestart)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(cursorACPBridgeRestart):
+		}
+	}
+}
+
+func (rh *RuntimeHost) runCursorACPBridge(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	hostEnd, bridgeEnd := net.Pipe()
+	go func() {
+		rh.serveConn(ctx, hostEnd, "")
+		cancel()
+	}()
+	home := userHome()
+	if n := rh.current(); n != nil && n.home != "" {
+		home = n.home
+	}
+	logf := func(string, ...any) {}
+	if rh.logger != nil {
+		logf = rh.logger.Printf
+	}
+	b := newCursorACPBridge(home, bridgeEnd, logf)
+	rh.cursorACP.mu.Lock()
+	rh.cursorACP.instance = b.instance
+	rh.cursorACP.mu.Unlock()
+	defer func() {
+		rh.cursorACP.mu.Lock()
+		if rh.cursorACP.instance == b.instance {
+			rh.cursorACP.instance = ""
+		}
+		rh.cursorACP.mu.Unlock()
+	}()
+	return b.run(ctx, rh.version)
+}
+
+// cursorACPBridge implements one net.Pipe() RuntimeHost connection for Cursor ACP.
+type cursorACPBridge struct {
+	home     string
+	conn     io.ReadWriteCloser
+	peer     *rpc.Peer
+	logf     func(format string, args ...any)
+	instance string
+	version  string
+
+	nextCardSeq atomic.Int64
+	wake        chan struct{}
+
+	mu       sync.Mutex
+	ctx      context.Context
+	sessions map[string]*cursorACPSession // by Persona session ID (cursor-cli-<uuid>)
+	kept     map[string]bool
+	hubUp    bool
+	pushed   string
+}
+
+type cursorACPQueuedPrompt struct {
+	text   string
+	images []proto.Image
+}
+
+type cursorACPSession struct {
+	id   string // cursor-cli-<uuid>
+	uuid string // lowercase native UUID
+
+	// opMu serializes subprocess spawn, session/load, and teardown for this session
+	// so two goroutines never open two subprocesses for the same ACP session.
+	opMu sync.Mutex
+
+	mu               sync.Mutex
+	cwd              string
+	title            string
+	dir              string // <cursorRoot>/acp-sessions/<uuid>
+	storeDB          string // <dir>/store.db
+	mode             string // Persona permission_mode: default, acceptEdits, plan, bypassPermissions
+	model            string
+	effort           string
+	thoughtConfigID  string
+	thoughtValues    []acpConfigOptionValue
+	status           string
+	updatedAt        time.Time
+	lastText         string
+	plan             *proto.PlanInfo
+	externalOpenPID  int
+	closedExplicitly bool
+
+	proc       *cursorACPProc
+	lock       *cursorACPSessionLock
+	idleTimer  *time.Timer
+	turnCtx    context.Context
+	turnCancel context.CancelFunc
+	busy       bool
+	activeAsks int
+	watched    bool
+
+	loading    bool
+	loaded     bool
+	historyGen int
+	items      []proto.Item
+	nextSeq    int
+	// Streaming accumulators flushed into items on kind switch or turn end.
+	curUser     strings.Builder
+	curThought  strings.Builder
+	curText     strings.Builder
+	toolCalls   map[string]*cursorACPToolCall
+	refusals    []string
+	queued      []cursorACPQueuedPrompt
+}
+
+func newCursorACPBridge(home string, conn io.ReadWriteCloser, logf func(string, ...any)) *cursorACPBridge {
+	if home == "" {
+		home = userHome()
+	}
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+	return &cursorACPBridge{
+		home:     home,
+		conn:     conn,
+		logf:     logf,
+		instance: newUUID(),
+		wake:     make(chan struct{}, 1),
+		sessions: make(map[string]*cursorACPSession),
+		kept:     make(map[string]bool),
+	}
+}
+
+func (b *cursorACPBridge) run(ctx context.Context, version string) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer b.conn.Close()
+	defer b.stopAllWorkers()
+
+	b.mu.Lock()
+	b.ctx = ctx
+	b.version = version
+	b.mu.Unlock()
+
+	b.peer = rpc.New("ca", b.conn)
+	b.peer.OnRequest = b.request
+	b.peer.OnEvent = b.notify
+	served := make(chan error, 1)
+	go func() { served <- b.peer.Serve(ctx, b.conn) }()
+
+	hello := map[string]any{
+		"runtime":  cursorACPRuntimeID,
+		"name":     "Cursor",
+		"agent":    cursorAgent,
+		"version":  version,
+		"instance": b.instance,
+		"caps": map[string]any{
+			"start":       true,
+			"send":        true,
+			"interrupt":   true,
+			"close":       true,
+			"modes":       true,
+			"model":       true,
+			"keep_always": true,
+			"readonly":    true,
+			"history":     true,
+		},
+	}
+	var helloRes struct {
+		Hub bool `json:"hub"`
+	}
+	if err := b.peer.Call(ctx, "runtime.hello", hello, &helloRes); err != nil {
+		return fmt.Errorf("hello: %w", err)
+	}
+	b.mu.Lock()
+	b.hubUp = helloRes.Hub
+	b.mu.Unlock()
+
+	b.refresh(true)
+
+	t := time.NewTicker(cursorACPScanEvery)
+	defer t.Stop()
+	for {
+		select {
+		case err := <-served:
+			if err == nil {
+				err = errors.New("runtime host closed connection")
+			}
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-t.C:
+			b.refresh(false)
+		case <-b.wake:
+			b.refresh(false)
+		}
+	}
+}
+
+func (b *cursorACPBridge) stopAllWorkers() {
+	b.mu.Lock()
+	list := make([]*cursorACPSession, 0, len(b.sessions))
+	for _, s := range b.sessions {
+		list = append(list, s)
+	}
+	b.mu.Unlock()
+	for _, s := range list {
+		s.stopWorker()
+	}
+}
+
+func (b *cursorACPBridge) wakeSoon() {
+	select {
+	case b.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (b *cursorACPBridge) notify(method string, params json.RawMessage) {
+	switch method {
+	case "runtime.hub":
+		var p struct {
+			Connected bool `json:"connected"`
+		}
+		if json.Unmarshal(params, &p) == nil {
+			b.mu.Lock()
+			b.hubUp = p.Connected
+			b.mu.Unlock()
+			if p.Connected {
+				b.refresh(true)
+			}
+		}
+	case "runtime.keep":
+		var p struct {
+			Sessions []string `json:"sessions"`
+		}
+		if json.Unmarshal(params, &p) == nil {
+			kept := make(map[string]bool, len(p.Sessions))
+			for _, id := range p.Sessions {
+				kept[id] = true
+			}
+			b.mu.Lock()
+			b.kept = kept
+			b.mu.Unlock()
+			b.wakeSoon()
+		}
+	}
+}
+
+// refresh scans ~/.cursor/acp-sessions/, merges with active in-memory sessions,
+// and pushes `runtime.sessions` whenever the snapshot changes.
+func (b *cursorACPBridge) refresh(force bool) {
+	disk := scanCursorACPSessions(b.home)
+	now := time.Now().UTC()
+	cutoff := now.Add(-time.Duration(cursorRecentDays) * 24 * time.Hour)
+
+	b.mu.Lock()
+	for _, rec := range disk {
+		s, ok := b.sessions[rec.ID]
+		if !ok {
+			s = &cursorACPSession{
+				id:        rec.ID,
+				uuid:      rec.UUID,
+				cwd:       rec.Cwd,
+				title:     rec.Title,
+				dir:       rec.Dir,
+				storeDB:   rec.StoreDB,
+				mode:      proto.ModeDefault,
+				status:    cursorACPDiskStatus(rec.Modified, now),
+				updatedAt: rec.Modified,
+				toolCalls: make(map[string]*cursorACPToolCall),
+			}
+			b.sessions[rec.ID] = s
+			continue
+		}
+		s.mu.Lock()
+		if s.dir == "" {
+			s.dir = rec.Dir
+			s.storeDB = rec.StoreDB
+		}
+		if s.cwd == "" {
+			s.cwd = rec.Cwd
+		}
+		if rec.Title != "" && s.title == "" {
+			s.title = rec.Title
+		}
+		if rec.Modified.After(s.updatedAt) {
+			s.updatedAt = rec.Modified
+		}
+		if s.proc == nil && !s.busy && s.activeAsks == 0 {
+			s.status = cursorACPDiskStatus(s.updatedAt, now)
+		}
+		s.mu.Unlock()
+	}
+
+	list := make([]*cursorACPSession, 0, len(b.sessions))
+	for _, s := range b.sessions {
+		list = append(list, s)
+	}
+	kept := make(map[string]bool, len(b.kept))
+	for k, v := range b.kept {
+		kept[k] = v
+	}
+	b.mu.Unlock()
+
+	// Check external open status outside b.mu so /proc scans never block requests.
+	type entry struct {
+		s         *cursorACPSession
+		updatedAt time.Time
+		active    bool
+	}
+	entries := make([]entry, 0, len(list))
+	for _, s := range list {
+		s.mu.Lock()
+		ownPID := 0
+		if s.proc != nil && s.proc.Alive() {
+			ownPID = s.proc.pid
+		}
+		storeDB := s.storeDB
+		active := s.proc != nil || s.busy || s.activeAsks > 0
+		updatedAt := s.updatedAt
+		closed := s.closedExplicitly
+		s.mu.Unlock()
+
+		extPID := 0
+		if storeDB != "" && ownPID == 0 {
+			if pid, open := checkCursorACPExternalOpen(storeDB, 0); open {
+				extPID = pid
+			}
+		}
+		s.mu.Lock()
+		s.externalOpenPID = extPID
+		s.mu.Unlock()
+
+		if closed && !active && !kept[s.id] {
+			continue
+		}
+		if !active && !kept[s.id] && updatedAt.Before(cutoff) {
+			continue
+		}
+		entries = append(entries, entry{s: s, updatedAt: updatedAt, active: active})
+	}
+
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].active != entries[j].active {
+			return entries[i].active
+		}
+		if !entries[i].updatedAt.Equal(entries[j].updatedAt) {
+			return entries[i].updatedAt.After(entries[j].updatedAt)
+		}
+		return entries[i].s.id < entries[j].s.id
+	})
+	if len(entries) > cursorRecentMax {
+		entries = entries[:cursorRecentMax]
+	}
+
+	rows := make([]map[string]any, 0, len(entries))
+	for _, e := range entries {
+		rows = append(rows, e.s.rowMap())
+	}
+	raw, err := json.Marshal(rows)
+	if err != nil {
+		return
+	}
+	sig := string(raw)
+	b.mu.Lock()
+	changed := force || sig != b.pushed
+	if changed {
+		b.pushed = sig
+	}
+	peer := b.peer
+	b.mu.Unlock()
+	if changed && peer != nil {
+		_ = peer.Notify("runtime.sessions", map[string]any{"sessions": rows})
+	}
+}
+
+func cursorACPDiskStatus(mod, now time.Time) string {
+	if !mod.IsZero() && now.Sub(mod) <= cursorIdleWindow {
+		return proto.StatusIdle
+	}
+	return proto.StatusOffline
+}
+
+func (s *cursorACPSession) rowMap() map[string]any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	status := s.status
+	if s.activeAsks > 0 {
+		status = proto.StatusBlocked
+	} else if s.busy {
+		status = proto.StatusWorking
+	} else if status == "" {
+		status = proto.StatusIdle
+	}
+	title := strings.TrimSpace(s.title)
+	if title == "" && s.cwd != "" {
+		title = filepath.Base(s.cwd)
+	}
+	row := map[string]any{
+		"session_id":       s.id,
+		"agent":            cursorAgent,
+		"agent_label":      "Cursor",
+		"cwd":              s.cwd,
+		"title":            title,
+		"status":           status,
+		"updated_at":       s.updatedAt.UTC().Format(time.RFC3339),
+		"permission_mode":  cmp.Or(s.mode, proto.ModeDefault),
+		"permission_modes": cursorACPPermissionModes,
+	}
+	if s.model != "" {
+		row["model"] = s.model
+	}
+	if s.effort != "" {
+		row["effort"] = s.effort
+	}
+	if s.lastText != "" {
+		row["last_text"] = s.lastText
+	}
+	if s.plan != nil {
+		row["plan"] = s.plan
+	}
+	if s.externalOpenPID > 0 {
+		row["capabilities"] = map[string]any{
+			"read":      true,
+			"send":      false,
+			"interrupt": false,
+			"approve":   false,
+			"close":     false,
+			"modes":     false,
+			"model":     false,
+		}
+		row["read_only_reason"] = fmt.Sprintf("Open in another process (pid %d)", s.externalOpenPID)
+	}
+	return row
+}
+
+// request handles RPC calls from RuntimeHost / Node.
+func (b *cursorACPBridge) request(ctx context.Context, method string, params json.RawMessage) (any, error) {
+	switch method {
+	case "session.start":
+		return b.handleStart(ctx, params)
+	case "session.send":
+		return b.handleSend(ctx, params)
+	case "session.interrupt":
+		return b.handleInterrupt(ctx, params)
+	case "session.close":
+		return b.handleClose(ctx, params)
+	case "session.items":
+		return b.handleItems(ctx, params)
+	case "session.item":
+		return b.handleItem(ctx, params)
+	case "session.watch":
+		return b.handleWatch(ctx, params, true)
+	case "session.unwatch":
+		return b.handleWatch(ctx, params, false)
+	case "session.modes":
+		return b.handleModes(ctx, params)
+	case "sessions.history":
+		return b.handleHistory(ctx, params)
+	default:
+		return nil, &rpc.Error{Code: "unsupported", Message: "unsupported: " + method}
+	}
+}
+
+func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessage) (any, error) {
+	var p struct {
+		Cwd            string        `json:"cwd"`
+		Prompt         string        `json:"prompt"`
+		Images         []proto.Image `json:"images"`
+		Resume         string        `json:"resume"`
+		Model          string        `json:"model"`
+		Effort         string        `json:"effort"`
+		PermissionMode string        `json:"permission_mode"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, &rpc.Error{Code: "invalid_params", Message: err.Error()}
+	}
+	if p.Resume != "" {
+		s, err := b.getOrDiscoverSession(p.Resume)
+		if err != nil {
+			return nil, err
+		}
+		if err := b.ensureLoaded(ctx, s); err != nil {
+			return nil, mapCursorACPError(err)
+		}
+		if strings.TrimSpace(p.Prompt) != "" || len(p.Images) > 0 {
+			if _, err := b.enqueuePrompt(s, p.Prompt, p.Images); err != nil {
+				return nil, err
+			}
+		}
+		b.refresh(true)
+		return map[string]any{"session": s.rowMap()}, nil
+	}
+
+	cwd := strings.TrimSpace(p.Cwd)
+	if cwd == "" {
+		cwd = b.home
+	}
+	if !filepath.IsAbs(cwd) {
+		if abs, err := filepath.Abs(cwd); err == nil {
+			cwd = abs
+		}
+	}
+	cwd = filepath.Clean(cwd)
+
+	mode := normalizeCursorACPMode(p.PermissionMode)
+	model := strings.TrimSpace(p.Model)
+	effort := strings.TrimSpace(p.Effort)
+
+	// Spawn a dedicated cursor-agent acp subprocess with cmd.Dir = cwd and --model <concrete>.
+	s := &cursorACPSession{
+		cwd:       cwd,
+		mode:      mode,
+		model:     model,
+		effort:    effort,
+		status:    proto.StatusIdle,
+		updatedAt: time.Now().UTC(),
+		toolCalls: make(map[string]*cursorACPToolCall),
+	}
+
+	proc, _, err := startCursorACPProc(
+		ctx,
+		cwd,
+		model,
+		b.version,
+		func(method string, raw json.RawMessage) { b.handleACPNotify(s, method, raw) },
+		func(rctx context.Context, method string, raw json.RawMessage) (any, *acpRPCError) {
+			return b.handleACPRequest(rctx, s, method, raw)
+		},
+		func(exitErr error) { b.onProcExit(s, exitErr) },
+	)
+	if err != nil {
+		return nil, mapCursorACPError(err)
+	}
+
+	var newRes acpSessionNewResult
+	callCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	err = proc.Call(callCtx, "session/new", map[string]any{
+		"cwd":        cwd,
+		"mcpServers": []any{},
+	}, &newRes)
+	cancel()
+	if err != nil {
+		proc.Close()
+		return nil, mapCursorACPError(err)
+	}
+	uuid := strings.ToLower(strings.TrimSpace(newRes.SessionID))
+	if uuid == "" {
+		proc.Close()
+		return nil, &rpc.Error{Code: codeCursorACPHandshakeFailed, Message: "cursor-agent acp session/new returned empty sessionId"}
+	}
+	sid := cursorIDPrefix + uuid
+	sessionDir := filepath.Join(cursorACPSessionsRoot(b.home), uuid)
+	lock, lockErr := acquireCursorACPSessionLock(sessionDir)
+	if lockErr != nil {
+		// Non-fatal on brand new session if dir wasn't created yet, log only.
+		b.logf("cursor-acp: lock new session %s: %v", sid, lockErr)
+	}
+
+	s.mu.Lock()
+	s.id = sid
+	s.uuid = uuid
+	s.dir = sessionDir
+	s.storeDB = filepath.Join(sessionDir, "store.db")
+	s.proc = proc
+	s.lock = lock
+	s.loaded = true
+	s.historyGen = 1
+	s.applySessionMetadataLocked(newRes.Modes, newRes.Models, newRes.ConfigOptions)
+	s.mu.Unlock()
+
+	// Apply requested ACP mode (e.g., plan mode) before the first turn.
+	if mode == proto.ModePlan {
+		_ = b.applySessionMode(ctx, s, mode)
+	}
+	// Apply effort if parameterized config option is exposed and model didn't already pin it.
+	if effort != "" {
+		_ = b.applySessionEffort(ctx, s, effort)
+	}
+
+	b.mu.Lock()
+	b.sessions[sid] = s
+	b.mu.Unlock()
+
+	// Publish the session row BEFORE starting the first prompt so RuntimeHost
+	// already recognizes ownership if the first turn immediately raises a card.
+	b.refresh(true)
+
+	if strings.TrimSpace(p.Prompt) != "" || len(p.Images) > 0 {
+		if _, err := b.enqueuePrompt(s, p.Prompt, p.Images); err != nil {
+			return nil, err
+		}
+	} else {
+		b.armIdleTimer(s)
+	}
+
+	return map[string]any{"session": s.rowMap()}, nil
+}
+
+func (b *cursorACPBridge) handleSend(ctx context.Context, params json.RawMessage) (any, error) {
+	var p struct {
+		SessionID string        `json:"session_id"`
+		Text      string        `json:"text"`
+		Images    []proto.Image `json:"images"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, &rpc.Error{Code: "invalid_params", Message: err.Error()}
+	}
+	if strings.TrimSpace(p.Text) == "" && len(p.Images) == 0 {
+		return map[string]any{"ok": true}, nil
+	}
+	s, err := b.getOrDiscoverSession(p.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	if err := b.ensureLoaded(ctx, s); err != nil {
+		return nil, mapCursorACPError(err)
+	}
+	queued, err := b.enqueuePrompt(s, p.Text, p.Images)
+	if err != nil {
+		return nil, err
+	}
+	if queued {
+		return map[string]any{"ok": true, "queued": true}, nil
+	}
+	return map[string]any{"ok": true}, nil
+}
+
+func (b *cursorACPBridge) handleInterrupt(_ context.Context, params json.RawMessage) (any, error) {
+	var p struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, &rpc.Error{Code: "invalid_params", Message: err.Error()}
+	}
+	s, err := b.getOrDiscoverSession(p.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	proc := s.proc
+	uuid := s.uuid
+	cancel := s.turnCancel
+	s.queued = nil
+	s.mu.Unlock()
+	if proc != nil && proc.Alive() {
+		_ = proc.Notify("session/cancel", map[string]any{"sessionId": uuid})
+	}
+	if cancel != nil {
+		cancel()
+	}
+	return map[string]any{"ok": true}, nil
+}
+
+func (b *cursorACPBridge) handleClose(_ context.Context, params json.RawMessage) (any, error) {
+	var p struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, &rpc.Error{Code: "invalid_params", Message: err.Error()}
+	}
+	s, err := b.getOrDiscoverSession(p.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	s.stopWorker()
+	s.mu.Lock()
+	s.status = proto.StatusOffline
+	s.closedExplicitly = true
+	s.mu.Unlock()
+	b.refresh(true)
+	return map[string]any{"ok": true}, nil
+}
+
+func (b *cursorACPBridge) handleItems(ctx context.Context, params json.RawMessage) (any, error) {
+	var p struct {
+		SessionID string `json:"session_id"`
+		Limit     int    `json:"limit"`
+		BeforeSeq *int   `json:"before_seq"`
+		AfterSeq  *int   `json:"after_seq"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, &rpc.Error{Code: "invalid_params", Message: err.Error()}
+	}
+	s, err := b.getOrDiscoverSession(p.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	loaded := s.loaded
+	s.mu.Unlock()
+	if !loaded {
+		if err := b.ensureLoaded(ctx, s); err != nil {
+			return nil, mapCursorACPError(err)
+		}
+	}
+
+	s.mu.Lock()
+	items := slices.Clone(s.items)
+	history := s.historyTokenLocked()
+	s.mu.Unlock()
+
+	limit := p.Limit
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	var filtered []proto.Item
+	hasMore := false
+	switch {
+	case p.AfterSeq != nil:
+		for _, it := range items {
+			if it.Seq > *p.AfterSeq {
+				filtered = append(filtered, it)
+			}
+		}
+		if len(filtered) > limit {
+			filtered = filtered[:limit]
+			hasMore = true
+		}
+	case p.BeforeSeq != nil:
+		for _, it := range items {
+			if it.Seq < *p.BeforeSeq {
+				filtered = append(filtered, it)
+			}
+		}
+		if len(filtered) > limit {
+			filtered = filtered[len(filtered)-limit:]
+			hasMore = true
+		}
+	default:
+		if len(items) > limit {
+			filtered = items[len(items)-limit:]
+			hasMore = true
+		} else {
+			filtered = items
+		}
+	}
+	if filtered == nil {
+		filtered = []proto.Item{}
+	}
+	nextSeq := 0
+	if len(items) > 0 {
+		nextSeq = items[len(items)-1].Seq + 1
+	}
+	return map[string]any{
+		"items":    filtered,
+		"has_more": hasMore,
+		"history":  history,
+		"next_seq": nextSeq,
+	}, nil
+}
+
+func (b *cursorACPBridge) handleItem(ctx context.Context, params json.RawMessage) (any, error) {
+	var p struct {
+		SessionID string `json:"session_id"`
+		Seq       int    `json:"seq"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, &rpc.Error{Code: "invalid_params", Message: err.Error()}
+	}
+	s, err := b.getOrDiscoverSession(p.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	loaded := s.loaded
+	s.mu.Unlock()
+	if !loaded {
+		if err := b.ensureLoaded(ctx, s); err != nil {
+			return nil, mapCursorACPError(err)
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, it := range s.items {
+		if it.Seq == p.Seq {
+			return it, nil
+		}
+	}
+	return nil, &rpc.Error{Code: codeNotFound, Message: fmt.Sprintf("item %d not found", p.Seq)}
+}
+
+func (b *cursorACPBridge) handleWatch(_ context.Context, params json.RawMessage, on bool) (any, error) {
+	var p struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, &rpc.Error{Code: "invalid_params", Message: err.Error()}
+	}
+	b.mu.Lock()
+	s := b.sessions[p.SessionID]
+	b.mu.Unlock()
+	if s != nil {
+		s.mu.Lock()
+		s.watched = on
+		s.mu.Unlock()
+	}
+	return map[string]any{"ok": true}, nil
+}
+
+func (b *cursorACPBridge) handleModes(ctx context.Context, params json.RawMessage) (any, error) {
+	var p struct {
+		SessionID      string `json:"session_id"`
+		PermissionMode string `json:"permission_mode"`
+		Model          string `json:"model"`
+		Effort         string `json:"effort"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, &rpc.Error{Code: "invalid_params", Message: err.Error()}
+	}
+	s, err := b.getOrDiscoverSession(p.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	if err := b.ensureLoaded(ctx, s); err != nil {
+		return nil, mapCursorACPError(err)
+	}
+	if p.PermissionMode != "" {
+		mode := normalizeCursorACPMode(p.PermissionMode)
+		if !cursorACPPermissionModes.Has(mode) {
+			return nil, &rpc.Error{Code: "unsupported", Message: "unsupported permission mode: " + p.PermissionMode}
+		}
+		if err := b.applySessionMode(ctx, s, mode); err != nil {
+			return nil, mapCursorACPError(err)
+		}
+	}
+	if strings.TrimSpace(p.Model) != "" {
+		if err := b.applySessionModel(ctx, s, strings.TrimSpace(p.Model)); err != nil {
+			return nil, mapCursorACPError(err)
+		}
+	}
+	if strings.TrimSpace(p.Effort) != "" {
+		if err := b.applySessionEffort(ctx, s, strings.TrimSpace(p.Effort)); err != nil {
+			return nil, mapCursorACPError(err)
+		}
+	}
+	b.refresh(true)
+	s.mu.Lock()
+	res := map[string]any{
+		"ok":              true,
+		"permission_mode": s.mode,
+		"model":           s.model,
+		"effort":          s.effort,
+	}
+	s.mu.Unlock()
+	return res, nil
+}
+
+func (b *cursorACPBridge) handleHistory(_ context.Context, params json.RawMessage) (any, error) {
+	var p struct {
+		Since  string `json:"since"`
+		Until  string `json:"until"`
+		Cursor string `json:"cursor"`
+		Limit  int    `json:"limit"`
+	}
+	_ = json.Unmarshal(params, &p)
+	now := time.Now().UTC()
+	var since, until time.Time
+	if s := strings.TrimSpace(p.Since); s != "" {
+		t, err := parseCursorACPTime(s)
+		if err != nil {
+			return nil, &rpc.Error{Code: "invalid_params", Message: "invalid since: " + err.Error()}
+		}
+		since = t
+	}
+	if u := strings.TrimSpace(p.Until); u != "" {
+		t, err := parseCursorACPTime(u)
+		if err != nil {
+			return nil, &rpc.Error{Code: "invalid_params", Message: "invalid until: " + err.Error()}
+		}
+		until = t
+	}
+	limit := p.Limit
+	if limit <= 0 {
+		limit = 200
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	var afterNano int64
+	var afterID string
+	hasAfter := false
+	if cur := strings.TrimSpace(p.Cursor); cur != "" {
+		if nsStr, id, ok := strings.Cut(cur, "|"); ok {
+			if ns, err := strconv.ParseInt(nsStr, 10, 64); err == nil {
+				afterNano, afterID, hasAfter = ns, id, true
+			}
+		}
+	}
+
+	disk := scanCursorACPSessions(b.home)
+	rows := make([]map[string]any, 0, min(len(disk), limit))
+	var lastNano int64
+	var lastID string
+	more := false
+	for _, rec := range disk {
+		if !since.IsZero() && rec.Modified.Before(since) {
+			continue
+		}
+		if !until.IsZero() && !rec.Modified.Before(until) {
+			continue
+		}
+		recNano := rec.Modified.UnixNano()
+		if hasAfter && (recNano > afterNano || (recNano == afterNano && rec.ID <= afterID)) {
+			continue
+		}
+		if len(rows) >= limit {
+			more = true
+			break
+		}
+		title := rec.Title
+		if title == "" {
+			title = filepath.Base(rec.Cwd)
+		}
+		rows = append(rows, map[string]any{
+			"session_id":  rec.ID,
+			"agent":       cursorAgent,
+			"agent_label": "Cursor",
+			"cwd":         rec.Cwd,
+			"title":       title,
+			"status":      cursorACPDiskStatus(rec.Modified, now),
+			"updated_at":  rec.Modified.UTC().Format(time.RFC3339),
+		})
+		lastNano, lastID = recNano, rec.ID
+	}
+	nextCursor := ""
+	if more && lastID != "" {
+		nextCursor = strconv.FormatInt(lastNano, 10) + "|" + lastID
+	}
+	return map[string]any{
+		"rows":        rows,
+		"next_cursor": nextCursor,
+		"complete":    !more,
+	}, nil
+}
+
+func parseCursorACPTime(raw string) (time.Time, error) {
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t.UTC(), nil
+	}
+	t, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return t.UTC(), nil
+}
+
+func (b *cursorACPBridge) getOrDiscoverSession(id string) (*cursorACPSession, error) {
+	b.mu.Lock()
+	if s := b.sessions[id]; s != nil {
+		b.mu.Unlock()
+		return s, nil
+	}
+	b.mu.Unlock()
+
+	uuid, ok := cursorACPUUIDFromID(id)
+	if !ok {
+		return nil, &rpc.Error{Code: codeNotFound, Message: "unknown cursor ACP session: " + id}
+	}
+	dir := filepath.Join(cursorACPSessionsRoot(b.home), uuid)
+	rec, ok := readCursorACPDiskSession(dir, uuid)
+	if !ok {
+		return nil, &rpc.Error{Code: codeNotFound, Message: "cursor ACP session not found: " + id}
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if s := b.sessions[rec.ID]; s != nil {
+		return s, nil
+	}
+	s := &cursorACPSession{
+		id:        rec.ID,
+		uuid:      rec.UUID,
+		cwd:       rec.Cwd,
+		title:     rec.Title,
+		dir:       rec.Dir,
+		storeDB:   rec.StoreDB,
+		mode:      proto.ModeDefault,
+		status:    cursorACPDiskStatus(rec.Modified, time.Now().UTC()),
+		updatedAt: rec.Modified,
+		toolCalls: make(map[string]*cursorACPToolCall),
+	}
+	b.sessions[rec.ID] = s
+	return s, nil
+}
+
+// ensureLoaded guarantees that session s has a live cursor-agent acp worker attached
+// and has completed `session/load`. Concurrently called requests for the same session
+// serialize on s.opMu so only one subprocess is ever opened for a session.
+func (b *cursorACPBridge) ensureLoaded(ctx context.Context, s *cursorACPSession) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	s.mu.Lock()
+	if s.proc != nil && s.proc.Alive() {
+		s.mu.Unlock()
+		return nil
+	}
+	cwd := s.cwd
+	model := s.model
+	uuid := s.uuid
+	dir := s.dir
+	storeDB := s.storeDB
+	desiredMode := s.mode
+	s.mu.Unlock()
+
+	// Cross-process guard 1: check whether an external process already has store.db open.
+	if storeDB != "" {
+		if extPID, open := checkCursorACPExternalOpen(storeDB, 0); open {
+			return &rpc.Error{
+				Code:    codeCursorACPOpenElsewhere,
+				Message: fmt.Sprintf("Cursor ACP session %s is already open in another process (pid %d)", s.id, extPID),
+			}
+		}
+	}
+	// Cross-process guard 2: acquire exclusive non-blocking flock on .persona-acp.lock.
+	lock, err := acquireCursorACPSessionLock(dir)
+	if err != nil {
+		return &rpc.Error{
+			Code:    codeCursorACPOpenElsewhere,
+			Message: fmt.Sprintf("Cursor ACP session %s is already open in another Persona process", s.id),
+		}
+	}
+
+	proc, _, err := startCursorACPProc(
+		ctx,
+		cwd,
+		model,
+		b.version,
+		func(method string, raw json.RawMessage) { b.handleACPNotify(s, method, raw) },
+		func(rctx context.Context, method string, raw json.RawMessage) (any, *acpRPCError) {
+			return b.handleACPRequest(rctx, s, method, raw)
+		},
+		func(exitErr error) { b.onProcExit(s, exitErr) },
+	)
+	if err != nil {
+		lock.Release()
+		return err
+	}
+
+	// Prepare replay state: suppress live notifications while session/load replays history.
+	s.mu.Lock()
+	s.proc = proc
+	s.lock = lock
+	s.loading = true
+	s.items = nil
+	s.nextSeq = 0
+	s.curUser.Reset()
+	s.curThought.Reset()
+	s.curText.Reset()
+	s.toolCalls = make(map[string]*cursorACPToolCall)
+	s.closedExplicitly = false
+	s.mu.Unlock()
+
+	var loadRes acpSessionLoadResult
+	loadCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	err = proc.Call(loadCtx, "session/load", map[string]any{
+		"sessionId":  uuid,
+		"cwd":        cwd,
+		"mcpServers": []any{},
+	}, &loadRes)
+	cancel()
+	if err != nil {
+		s.mu.Lock()
+		s.loading = false
+		if s.proc == proc {
+			s.proc = nil
+		}
+		if s.lock == lock {
+			s.lock = nil
+		}
+		s.mu.Unlock()
+		proc.Close()
+		lock.Release()
+		return err
+	}
+
+	s.mu.Lock()
+	s.flushAllLocked(false)
+	s.loading = false
+	s.loaded = true
+	s.historyGen++
+	s.applySessionMetadataLocked(loadRes.Modes, loadRes.Models, loadRes.ConfigOptions)
+	if s.status == proto.StatusOffline {
+		s.status = proto.StatusIdle
+	}
+	s.mu.Unlock()
+
+	// Re-apply Persona's mode if it differs from ACP's restored mode.
+	if desiredMode == proto.ModePlan {
+		_ = b.applySessionMode(ctx, s, desiredMode)
+	}
+	b.armIdleTimer(s)
+	b.wakeSoon()
+	return nil
+}
+
+func (s *cursorACPSession) applySessionMetadataLocked(modes *acpModesState, models *acpModelsState, opts []acpConfigOption) {
+	if modes != nil && modes.CurrentModeID != "" {
+		if modes.CurrentModeID == "plan" && s.mode != proto.ModeBypass {
+			s.mode = proto.ModePlan
+		}
+	}
+	if models != nil && models.CurrentModelID != "" && s.model == "" {
+		s.model = models.CurrentModelID
+	}
+	for _, opt := range opts {
+		cat := strings.ToLower(strings.TrimSpace(opt.Category))
+		id := strings.ToLower(strings.TrimSpace(opt.ID))
+		if cat == "thought_level" || id == "reasoning_effort" || id == "thinking" || id == "effort" || id == "thought_level" {
+			s.thoughtConfigID = opt.ID
+			s.thoughtValues = opt.Options
+			if opt.CurrentValue != "" && s.effort == "" {
+				s.effort = opt.CurrentValue
+			}
+		}
+		if (cat == "model" || id == "model") && opt.CurrentValue != "" && s.model == "" {
+			s.model = opt.CurrentValue
+		}
+	}
+}
+
+func (b *cursorACPBridge) applySessionMode(ctx context.Context, s *cursorACPSession, mode string) error {
+	mode = normalizeCursorACPMode(mode)
+	acpMode := "agent"
+	if mode == proto.ModePlan {
+		acpMode = "plan"
+	}
+	s.mu.Lock()
+	proc := s.proc
+	uuid := s.uuid
+	s.mode = mode
+	s.mu.Unlock()
+	if proc != nil && proc.Alive() {
+		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err := proc.Call(cctx, "session/set_mode", map[string]any{
+			"sessionId": uuid,
+			"modeId":    acpMode,
+		}, nil)
+		cancel()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (b *cursorACPBridge) applySessionModel(ctx context.Context, s *cursorACPSession, model string) error {
+	s.mu.Lock()
+	proc := s.proc
+	uuid := s.uuid
+	s.mu.Unlock()
+	if proc != nil && proc.Alive() {
+		cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		err := proc.Call(cctx, "session/set_model", map[string]any{
+			"sessionId": uuid,
+			"modelId":   model,
+		}, nil)
+		cancel()
+		if err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	s.model = model
+	s.mu.Unlock()
+	return nil
+}
+
+func (b *cursorACPBridge) applySessionEffort(ctx context.Context, s *cursorACPSession, effort string) error {
+	s.mu.Lock()
+	proc := s.proc
+	uuid := s.uuid
+	configID := s.thoughtConfigID
+	vals := slices.Clone(s.thoughtValues)
+	s.effort = effort
+	s.mu.Unlock()
+	if proc == nil || !proc.Alive() || configID == "" {
+		return nil
+	}
+	val := effort
+	if len(vals) > 0 {
+		matched := ""
+		for _, v := range vals {
+			if strings.EqualFold(v.Value, effort) || strings.EqualFold(v.Name, effort) {
+				matched = v.Value
+				break
+			}
+		}
+		if matched == "" {
+			return nil
+		}
+		val = matched
+	}
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	var res struct {
+		ConfigOptions []acpConfigOption `json:"configOptions"`
+	}
+	err := proc.Call(cctx, "session/set_config_option", map[string]any{
+		"sessionId": uuid,
+		"configId":  configID,
+		"value":     val,
+	}, &res)
+	cancel()
+	if err == nil && len(res.ConfigOptions) > 0 {
+		s.mu.Lock()
+		s.applySessionMetadataLocked(nil, nil, res.ConfigOptions)
+		s.mu.Unlock()
+	}
+	return err
+}
+
+func (b *cursorACPBridge) enqueuePrompt(s *cursorACPSession, text string, images []proto.Image) (queued bool, err error) {
+	s.mu.Lock()
+	if s.busy {
+		s.queued = append(s.queued, cursorACPQueuedPrompt{text: text, images: slices.Clone(images)})
+		s.mu.Unlock()
+		return true, nil
+	}
+	s.cancelIdleTimerLocked()
+	s.busy = true
+	s.status = proto.StatusWorking
+	s.updatedAt = time.Now().UTC()
+	s.mu.Unlock()
+
+	b.mu.Lock()
+	baseCtx := b.ctx
+	b.mu.Unlock()
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+
+	go b.runTurnLoop(baseCtx, s, cursorACPQueuedPrompt{text: text, images: slices.Clone(images)})
+	return false, nil
+}
+
+func (b *cursorACPBridge) runTurnLoop(baseCtx context.Context, s *cursorACPSession, first cursorACPQueuedPrompt) {
+	cur := first
+	for {
+		b.runOnePrompt(baseCtx, s, cur, true)
+
+		// If the user denied a tool call with an explanation, carry that refusal back to the Agent
+		// as a follow-up prompt because ACP's reject-once carries no text field.
+		for {
+			refusal := s.takeRefusals()
+			if refusal == "" {
+				break
+			}
+			b.runOnePrompt(baseCtx, s, cursorACPQueuedPrompt{text: prompts.RenderRefused(refusal)}, false)
+		}
+
+		// Drain any queued user message before returning to idle.
+		s.mu.Lock()
+		if len(s.queued) > 0 {
+			cur = s.queued[0]
+			s.queued = s.queued[1:]
+			s.mu.Unlock()
+			continue
+		}
+		s.busy = false
+		if s.status == proto.StatusWorking {
+			s.status = proto.StatusDone
+		}
+		s.updatedAt = time.Now().UTC()
+		s.mu.Unlock()
+		b.armIdleTimer(s)
+		b.refresh(true)
+		return
+	}
+}
+
+func (b *cursorACPBridge) runOnePrompt(baseCtx context.Context, s *cursorACPSession, msg cursorACPQueuedPrompt, appendUserItem bool) {
+	if err := b.ensureLoaded(baseCtx, s); err != nil {
+		b.logf("cursor-acp %s: ensureLoaded failed: %v", s.id, err)
+		return
+	}
+
+	if appendUserItem && strings.TrimSpace(msg.text) != "" {
+		s.mu.Lock()
+		it := s.appendItemLocked(proto.Item{
+			Role: "user",
+			Kind: "text",
+			Text: msg.text,
+		})
+		history := s.historyTokenLocked()
+		s.updatedAt = time.Now().UTC()
+		s.mu.Unlock()
+		b.pushItems(s.id, []proto.Item{it}, history)
+	}
+
+	blocks := make([]map[string]any, 0, 1+len(msg.images))
+	if strings.TrimSpace(msg.text) != "" {
+		blocks = append(blocks, map[string]any{
+			"type": "text",
+			"text": msg.text,
+		})
+	}
+	for _, img := range msg.images {
+		if img.Data == "" {
+			continue
+		}
+		mime := cmp.Or(strings.TrimSpace(img.Mime), "image/png")
+		blocks = append(blocks, map[string]any{
+			"type":     "image",
+			"data":     img.Data,
+			"mimeType": mime,
+		})
+	}
+	if len(blocks) == 0 {
+		return
+	}
+
+	turnCtx, cancel := context.WithCancel(baseCtx)
+	s.mu.Lock()
+	proc := s.proc
+	uuid := s.uuid
+	s.turnCtx = turnCtx
+	s.turnCancel = cancel
+	s.status = proto.StatusWorking
+	s.mu.Unlock()
+	b.refresh(false)
+
+	var res acpPromptResult
+	err := proc.Call(turnCtx, "session/prompt", map[string]any{
+		"sessionId": uuid,
+		"prompt":    blocks,
+	}, &res)
+	cancel()
+
+	s.mu.Lock()
+	s.turnCtx = nil
+	s.turnCancel = nil
+	flushed := s.flushAllLocked(false)
+	history := s.historyTokenLocked()
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			s.status = proto.StatusIdle
+		} else {
+			b.logf("cursor-acp %s: session/prompt: %v", s.id, err)
+			s.status = proto.StatusIdle
+		}
+	} else if res.StopReason == "cancelled" {
+		s.status = proto.StatusIdle
+	}
+	s.updatedAt = time.Now().UTC()
+	s.mu.Unlock()
+
+	if len(flushed) > 0 {
+		b.pushItems(s.id, flushed, history)
+	}
+}
+
+// handleACPNotify processes incoming `session/update` notifications from cursor-agent acp.
+func (b *cursorACPBridge) handleACPNotify(s *cursorACPSession, method string, raw json.RawMessage) {
+	if method != "session/update" {
+		return
+	}
+	var p acpSessionUpdateParams
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return
+	}
+	u := p.Update
+
+	var toPush []proto.Item
+	var deltaText string
+	var history string
+	var needRefresh bool
+
+	s.mu.Lock()
+	loading := s.loading
+	switch u.SessionUpdate {
+	case "available_commands_update":
+		// Ignore: skills/slash-commands advertisement must not enter the message timeline.
+	case "user_message_chunk":
+		if loading {
+			if txt := extractACPChunkText(u.Content); txt != "" {
+				toPush = append(toPush, s.flushNonUserLocked()...)
+				s.curUser.WriteString(txt)
+			}
+		}
+	case "agent_thought_chunk":
+		if txt := extractACPChunkText(u.Content); txt != "" {
+			toPush = append(toPush, s.flushExceptThoughtLocked()...)
+			s.curThought.WriteString(txt)
+		}
+	case "agent_message_chunk":
+		if txt := extractACPChunkText(u.Content); txt != "" {
+			toPush = append(toPush, s.flushExceptTextLocked()...)
+			s.curText.WriteString(txt)
+			if !loading {
+				deltaText = txt
+			}
+		}
+	case "tool_call":
+		toPush = append(toPush, s.flushAllLocked(false)...)
+		tc := s.upsertToolCallLocked(u)
+		toolName, toolInput, _, _ := cursorACPMapTool(acpPermissionToolCall{
+			ToolCallID: u.ToolCallID,
+			Title:      u.Title,
+			Kind:       u.Kind,
+			Status:     u.Status,
+			RawInput:   u.RawInput,
+			Locations:  u.Locations,
+		}, tc)
+		it := s.appendItemLocked(proto.Item{
+			Role:      "assistant",
+			Kind:      "tool_use",
+			ToolUseID: cleanCursorACPToolCallID(u.ToolCallID),
+			ToolName:  toolName,
+			ToolInput: toolInput,
+		})
+		toPush = append(toPush, it)
+	case "tool_call_update":
+		s.upsertToolCallLocked(u)
+		status := strings.ToLower(strings.TrimSpace(u.Status))
+		if status == "completed" || status == "failed" {
+			toPush = append(toPush, s.flushAllLocked(false)...)
+			outText := extractACPToolResultText(u.RawOutput, u.Content)
+			it := s.appendItemLocked(proto.Item{
+				Role:      "user",
+				Kind:      "tool_result",
+				ToolUseID: cleanCursorACPToolCallID(u.ToolCallID),
+				Text:      outText,
+				IsError:   status == "failed",
+			})
+			toPush = append(toPush, it)
+		}
+	case "plan":
+		if len(u.Entries) > 0 {
+			steps := make([]proto.PlanStep, 0, len(u.Entries))
+			done := 0
+			current := ""
+			for _, e := range u.Entries {
+				st := strings.ToLower(strings.TrimSpace(e.Status))
+				txt := strings.TrimSpace(e.Content)
+				if st == "completed" {
+					done++
+				} else if st == "in_progress" && current == "" {
+					current = txt
+				}
+				steps = append(steps, proto.PlanStep{
+					Text:   txt,
+					Status: proto.PlanStepStatus(st),
+				})
+			}
+			s.plan = &proto.PlanInfo{
+				Done:    done,
+				Total:   len(steps),
+				Current: current,
+				At:      time.Now().UTC(),
+				Items:   steps,
+			}
+			needRefresh = true
+		}
+	case "current_mode_update":
+		if u.CurrentModeID == "plan" && s.mode != proto.ModeBypass {
+			s.mode = proto.ModePlan
+			needRefresh = true
+		} else if u.CurrentModeID == "agent" && s.mode == proto.ModePlan {
+			s.mode = proto.ModeDefault
+			needRefresh = true
+		}
+	case "session_info_update":
+		if title := strings.TrimSpace(u.Title); title != "" && title != s.title {
+			s.title = title
+			needRefresh = true
+		}
+	}
+	if !loading {
+		s.updatedAt = time.Now().UTC()
+	}
+	history = s.historyTokenLocked()
+	s.mu.Unlock()
+
+	if loading {
+		return
+	}
+	if deltaText != "" {
+		b.pushDelta(s.id, deltaText)
+	}
+	if len(toPush) > 0 {
+		b.pushItems(s.id, toPush, history)
+	}
+	if needRefresh {
+		b.wakeSoon()
+	}
+}
+
+func (s *cursorACPSession) upsertToolCallLocked(u acpSessionUpdate) *cursorACPToolCall {
+	if s.toolCalls == nil {
+		s.toolCalls = make(map[string]*cursorACPToolCall)
+	}
+	tc := s.toolCalls[u.ToolCallID]
+	if tc == nil {
+		tc = &cursorACPToolCall{ToolCallID: u.ToolCallID}
+		s.toolCalls[u.ToolCallID] = tc
+	}
+	if u.Title != "" {
+		tc.Title = u.Title
+	}
+	if u.Kind != "" {
+		tc.Kind = u.Kind
+	}
+	if u.Status != "" {
+		tc.Status = u.Status
+	}
+	if len(u.RawInput) > 0 && string(u.RawInput) != "null" && string(u.RawInput) != "{}" {
+		tc.RawInput = slices.Clone(u.RawInput)
+	}
+	if len(u.Locations) > 0 {
+		tc.Locations = slices.Clone(u.Locations)
+	}
+	return tc
+}
+
+func (s *cursorACPSession) lookupToolCallLocked(toolCallID string) *cursorACPToolCall {
+	if s.toolCalls == nil {
+		return nil
+	}
+	if tc := s.toolCalls[toolCallID]; tc != nil {
+		cp := *tc
+		cp.RawInput = slices.Clone(tc.RawInput)
+		cp.Locations = slices.Clone(tc.Locations)
+		return &cp
+	}
+	return nil
+}
+
+func (s *cursorACPSession) appendItemLocked(it proto.Item) proto.Item {
+	s.nextSeq++
+	it.Seq = s.nextSeq
+	s.items = append(s.items, it)
+	if it.Role == "assistant" && it.Kind == "text" && strings.TrimSpace(it.Text) != "" {
+		s.lastText = strings.TrimSpace(it.Text)
+	}
+	return it
+}
+
+func (s *cursorACPSession) flushNonUserLocked() []proto.Item {
+	var out []proto.Item
+	if s.curThought.Len() > 0 {
+		out = append(out, s.appendItemLocked(proto.Item{Role: "assistant", Kind: "thinking", Text: s.curThought.String()}))
+		s.curThought.Reset()
+	}
+	if s.curText.Len() > 0 {
+		out = append(out, s.appendItemLocked(proto.Item{Role: "assistant", Kind: "text", Text: s.curText.String()}))
+		s.curText.Reset()
+	}
+	return out
+}
+
+func (s *cursorACPSession) flushExceptThoughtLocked() []proto.Item {
+	var out []proto.Item
+	if s.curUser.Len() > 0 {
+		out = append(out, s.appendItemLocked(proto.Item{Role: "user", Kind: "text", Text: s.curUser.String()}))
+		s.curUser.Reset()
+	}
+	if s.curText.Len() > 0 {
+		out = append(out, s.appendItemLocked(proto.Item{Role: "assistant", Kind: "text", Text: s.curText.String()}))
+		s.curText.Reset()
+	}
+	return out
+}
+
+func (s *cursorACPSession) flushExceptTextLocked() []proto.Item {
+	var out []proto.Item
+	if s.curUser.Len() > 0 {
+		out = append(out, s.appendItemLocked(proto.Item{Role: "user", Kind: "text", Text: s.curUser.String()}))
+		s.curUser.Reset()
+	}
+	if s.curThought.Len() > 0 {
+		out = append(out, s.appendItemLocked(proto.Item{Role: "assistant", Kind: "thinking", Text: s.curThought.String()}))
+		s.curThought.Reset()
+	}
+	return out
+}
+
+func (s *cursorACPSession) flushAllLocked(_ bool) []proto.Item {
+	var out []proto.Item
+	if s.curUser.Len() > 0 {
+		out = append(out, s.appendItemLocked(proto.Item{Role: "user", Kind: "text", Text: s.curUser.String()}))
+		s.curUser.Reset()
+	}
+	if s.curThought.Len() > 0 {
+		out = append(out, s.appendItemLocked(proto.Item{Role: "assistant", Kind: "thinking", Text: s.curThought.String()}))
+		s.curThought.Reset()
+	}
+	if s.curText.Len() > 0 {
+		out = append(out, s.appendItemLocked(proto.Item{Role: "assistant", Kind: "text", Text: s.curText.String()}))
+		s.curText.Reset()
+	}
+	return out
+}
+
+func (s *cursorACPSession) historyTokenLocked() string {
+	return fmt.Sprintf("cursor-acp:%s:%d", s.uuid, max(s.historyGen, 1))
+}
+
+func (s *cursorACPSession) noteRefusal(reason string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.refusals = append(s.refusals, reason)
+}
+
+func (s *cursorACPSession) takeRefusals() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.refusals) == 0 {
+		return ""
+	}
+	joined := strings.Join(s.refusals, "\n")
+	s.refusals = nil
+	return joined
+}
+
+func (s *cursorACPSession) cancelIdleTimerLocked() {
+	if s.idleTimer != nil {
+		s.idleTimer.Stop()
+		s.idleTimer = nil
+	}
+}
+
+func (b *cursorACPBridge) armIdleTimer(s *cursorACPSession) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cancelIdleTimerLocked()
+	if s.proc == nil || s.busy || s.activeAsks > 0 {
+		return
+	}
+	timeout := cursorACPIdleTimeout
+	if timeout <= 0 {
+		return
+	}
+	s.idleTimer = time.AfterFunc(timeout, func() {
+		b.reclaimIfIdle(s)
+	})
+}
+
+func (b *cursorACPBridge) reclaimIfIdle(s *cursorACPSession) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	s.mu.Lock()
+	if s.proc == nil || s.busy || s.activeAsks > 0 {
+		s.mu.Unlock()
+		return
+	}
+	proc := s.proc
+	lock := s.lock
+	s.proc = nil
+	s.lock = nil
+	s.cancelIdleTimerLocked()
+	if s.status == proto.StatusWorking || s.status == proto.StatusBlocked {
+		s.status = proto.StatusIdle
+	}
+	s.mu.Unlock()
+	proc.Close()
+	lock.Release()
+	b.wakeSoon()
+}
+
+func (s *cursorACPSession) stopWorker() {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	s.mu.Lock()
+	proc := s.proc
+	lock := s.lock
+	cancel := s.turnCancel
+	s.proc = nil
+	s.lock = nil
+	s.turnCancel = nil
+	s.busy = false
+	s.queued = nil
+	s.cancelIdleTimerLocked()
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if proc != nil {
+		proc.Close()
+	}
+	if lock != nil {
+		lock.Release()
+	}
+}
+
+func (b *cursorACPBridge) onProcExit(s *cursorACPSession, _ error) {
+	s.mu.Lock()
+	lock := s.lock
+	s.proc = nil
+	s.lock = nil
+	s.cancelIdleTimerLocked()
+	if s.busy {
+		s.busy = false
+	}
+	if s.status == proto.StatusWorking || s.status == proto.StatusBlocked {
+		s.status = proto.StatusIdle
+	}
+	s.mu.Unlock()
+	if lock != nil {
+		lock.Release()
+	}
+	b.wakeSoon()
+}
+
+// askCard forwards an interaction card (permission, question, or plan) to RuntimeHost
+// via `interaction.create` and blocks until the user (or hub AlwaysKeys memory) answers.
+func (b *cursorACPBridge) askCard(ctx context.Context, s *cursorACPSession, req map[string]any) (proto.Resolution, error) {
+	s.mu.Lock()
+	s.activeAsks++
+	s.cancelIdleTimerLocked()
+	s.mu.Unlock()
+	b.refresh(true)
+
+	defer func() {
+		s.mu.Lock()
+		if s.activeAsks > 0 {
+			s.activeAsks--
+		}
+		s.mu.Unlock()
+		b.refresh(true)
+	}()
+
+	askCtx, cancel := context.WithTimeout(ctx, cursorACPAskTimeout)
+	defer cancel()
+
+	var res proto.Resolution
+	if err := b.peer.Call(askCtx, "interaction.create", map[string]any{"interaction": req}, &res); err != nil {
+		return proto.Resolution{Dismiss: true}, err
+	}
+	return res, nil
+}
+
+func (b *cursorACPBridge) pushDelta(sessionID, text string) {
+	b.mu.Lock()
+	peer := b.peer
+	b.mu.Unlock()
+	if peer == nil {
+		return
+	}
+	_ = peer.Notify("session.delta", map[string]any{
+		"session_id": sessionID,
+		"text":       text,
+	})
+}
+
+func (b *cursorACPBridge) pushItems(sessionID string, items []proto.Item, history string) {
+	if len(items) == 0 {
+		return
+	}
+	b.mu.Lock()
+	peer := b.peer
+	b.mu.Unlock()
+	if peer == nil {
+		return
+	}
+	_ = peer.Notify("session.items", map[string]any{
+		"session_id": sessionID,
+		"items":      items,
+		"from_seq":   items[0].Seq,
+		"to_seq":     items[len(items)-1].Seq,
+		"history":    history,
+	})
+}
+
+func extractACPChunkText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var block acpContentBlock
+	if json.Unmarshal(raw, &block) == nil {
+		if block.Text != "" {
+			return block.Text
+		}
+		if block.Content != nil && block.Content.Text != "" {
+			return block.Content.Text
+		}
+	}
+	var blocks []acpContentBlock
+	if json.Unmarshal(raw, &blocks) == nil {
+		var sb strings.Builder
+		for _, bl := range blocks {
+			if txt := cursorACPBlockText(bl); txt != "" {
+				sb.WriteString(txt)
+			}
+		}
+		return sb.String()
+	}
+	return ""
+}
+
+func extractACPToolResultText(rawOutput, content json.RawMessage) string {
+	if len(rawOutput) > 0 && string(rawOutput) != "null" {
+		var s string
+		if json.Unmarshal(rawOutput, &s) == nil && s != "" {
+			return s
+		}
+		var m map[string]any
+		if json.Unmarshal(rawOutput, &m) == nil {
+			for _, k := range []string{"stdout", "output", "text", "result", "error", "stderr"} {
+				if v, ok := m[k].(string); ok && v != "" {
+					return v
+				}
+			}
+		}
+	}
+	if txt := extractACPChunkText(content); txt != "" {
+		return txt
+	}
+	if len(rawOutput) > 0 && string(rawOutput) != "null" && string(rawOutput) != "{}" {
+		return string(rawOutput)
+	}
+	return ""
+}
+
+func normalizeCursorACPMode(mode string) string {
+	switch strings.TrimSpace(mode) {
+	case "", proto.ModeDefault, "auto":
+		return proto.ModeDefault
+	case "acceptEdits":
+		return "acceptEdits"
+	case proto.ModePlan:
+		return proto.ModePlan
+	case proto.ModeBypass:
+		return proto.ModeBypass
+	default:
+		return strings.TrimSpace(mode)
+	}
+}
+
+func mapCursorACPError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var rpcErr *rpc.Error
+	if errors.As(err, &rpcErr) {
+		return rpcErr
+	}
+	switch {
+	case isACPAuthError(err):
+		return &rpc.Error{
+			Code:    codeCursorACPAuthRequired,
+			Message: "Cursor CLI is not signed in. Run `cursor-agent login` on this machine and try again.",
+		}
+	case errors.Is(err, errCursorACPUnavailable):
+		return &rpc.Error{
+			Code:    codeCursorACPUnavailable,
+			Message: err.Error(),
+		}
+	case errors.Is(err, errCursorACPHandshakeFailed):
+		return &rpc.Error{
+			Code:    codeCursorACPHandshakeFailed,
+			Message: err.Error(),
+		}
+	default:
+		return &rpc.Error{
+			Code:    "cursor_acp_error",
+			Message: err.Error(),
+		}
+	}
+}

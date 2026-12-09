@@ -409,6 +409,9 @@ type Node struct {
 	// cursor reads Cursor CLI's conversations under ~/.cursor once the manager turns it on (node.configure
 	// cursor_history, cursor_history.go); off by default.
 	cursor cursorState
+	// cursorACPOff disables the default Cursor ACP start path so new Cursor starts fall back to terminal mode
+	// (node.configure cursor_acp, cursoracp_route.go); off (ACP enabled) by default.
+	cursorACPOff atomic.Bool
 	// cursorPanes: which conversation each Cursor pane runs and its turn (cursor_pane.go)
 	cursorPanes cursorPanes
 	// cursorAsk: when each open Cursor approval card was first seen (cursorask.go)
@@ -1999,6 +2002,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			// manager while Cursor is switched on for it under Settings › discovered tools. nil leaves it as it is,
 			// except that a full configuration without it (an older manager) turns it off.
 			CursorHistory *bool `json:"cursor_history"`
+			// CursorACP: master switch for starting new Cursor sessions through `cursor-agent acp` instead of a
+			// terminal pane (cursoracp_route.go). Defaults to true when omitted.
+			CursorACP *bool `json:"cursor_acp"`
 		}
 		if err := json.Unmarshal(params, &c); err != nil {
 			return nil, err
@@ -2050,10 +2056,13 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		} else if c.MachineID != "" {
 			n.setCursorHistory(false) // the manager's own call follows a new connection's configuration
 		}
+		if c.CursorACP != nil {
+			n.setCursorACP(*c.CursorACP)
+		}
 		if c.ClaudeDirs != nil || ((c.HubFeatures == nil || c.MachineID != "") &&
 			c.Keep == nil && c.AgyIdleCompaction == nil && c.PendingInteractionSessions == nil &&
 			c.BotmuxOwnerUnionID == nil && c.ManagerFeatures == nil && c.CodexDirsBlocked == nil &&
-			c.CursorHistory == nil) { // partial updates leave the directories
+			c.CursorHistory == nil && c.CursorACP == nil) { // partial updates leave the directories
 			n.setKnownClaudeDirsWithExplicit(c.ClaudeDirs, c.ClaudeConfigDirs)
 		}
 		if c.ClaudeDirsBlocked != nil {
@@ -2666,6 +2675,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			if s, instead, err, ok := n.runtimeStart(withStartHost(ctx, p.Host), rp); ok {
 				res, err := n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
 				return withInstead(res, err, instead)
+			}
+		}
+		if method == "session.start" {
+			if s, err, ok := n.tryStartCursorACP(ctx, p.Host, p.InPane, p.ResumeSessionID, p.Launcher, p.AgentType, rp); ok {
+				return n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
 			}
 		}
 		if err := n.checkStartHost(p.Host); err != nil {
