@@ -1434,6 +1434,11 @@ nonisolated struct SessionCapabilities: Codable, Hashable, Sendable {
     /// an external Codex owner or Codex Desktop. Nil from an older node, or a value this app cannot read: the app keeps
     /// its agent-based fallback (`Session.steersQueue`).
     var queueSendNow: Bool?
+    /// The node's word on editing this session's queue (`queue_edit`; web `QueuePanel.tsx` `editable`): taking a queued
+    /// message back to the composer, deleting one, or moving rows into a new order. A Cursor ACP runtime says true; an
+    /// Antigravity CLI pane says false although its queue takes Send Now. Nil from an older node, or a value this app
+    /// cannot read: the app keeps the web's fallback (`Session.canEditQueue`).
+    var queueEdit: Bool?
 
     enum CodingKeys: String, CodingKey {
         case read, send, interrupt, approve, terminal, attach, modes, takeover, close, rename, model, rewind
@@ -1442,6 +1447,7 @@ nonisolated struct SessionCapabilities: Codable, Hashable, Sendable {
         case editInPlace = "edit_in_place"
         case permissionModes = "permission_modes"
         case queueSendNow = "queue_send_now"
+        case queueEdit = "queue_edit"
     }
 
     init(from decoder: Decoder) throws {
@@ -1463,6 +1469,7 @@ nonisolated struct SessionCapabilities: Codable, Hashable, Sendable {
         editInPlace = try? c.decodeIfPresent(Bool.self, forKey: .editInPlace)
         permissionModes = try? c.decodeIfPresent([String].self, forKey: .permissionModes)
         queueSendNow = try? c.decodeIfPresent(Bool.self, forKey: .queueSendNow)
+        queueEdit = try? c.decodeIfPresent(Bool.self, forKey: .queueEdit)
     }
 }
 
@@ -2138,10 +2145,25 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         if let declared = capabilities?.queueSendNow { return declared }
         return assistant || (sourceKind != "runtime" && (isClaude || isCodex || agent == "agy"))
     }
+    /// Its own queued messages can be edited — taken back to the composer, deleted, or reordered — as on the web
+    /// (`QueuePanel.tsx` `editable`): the node's `capabilities.queue_edit` wins. An older node that omits it keeps the
+    /// web's fallback, a Persona conversation or a non-runtime source whose agent is not Antigravity CLI (its queue
+    /// takes Send Now but not an edit or a new order).
+    var canEditQueue: Bool {
+        guard canSend else { return false }
+        if let declared = capabilities?.queueEdit { return declared }
+        let runtimeSource = !assistant && sourceKind == "runtime"
+        return !runtimeSource && agent != "agy"
+    }
     /// Its queued messages move up and down (#6088): a Claude Code in a terminal pane, whose queue the node re-types in
-    /// the new order, or a Persona conversation. Send Now reaches further (`steersQueue`): an Antigravity CLI's queue
-    /// takes Send Now but not a new order (its node says `queue_edit: false`).
-    var reordersQueue: Bool { canSend && (assistant || (isClaude && !hasSource && paneID != nil)) }
+    /// the new order, or a Persona conversation; a node's explicit `queue_edit` decides for every other agent, so a
+    /// Cursor ACP queue that declares it can reorder too. Send Now reaches further (`steersQueue`): an Antigravity
+    /// CLI's queue takes Send Now but not a new order (its node says `queue_edit: false`).
+    var reordersQueue: Bool {
+        guard canSend else { return false }
+        if let declared = capabilities?.queueEdit { return declared }
+        return assistant || (isClaude && !hasSource && paneID != nil)
+    }
     /// A declared modes capability wins, including a runtime such as Orca or agy; an older hub that omits it keeps the old rule.
     /// As on the web, a non-assistant must be live, while an assistant can apply its modes to the next run even while offline.
     var canChangeModes: Bool { canSend && (assistant || status.isLive) && (capabilities?.modes ?? (assistant || isClaude)) }
