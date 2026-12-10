@@ -211,7 +211,8 @@ struct QueueSteerTests {
         await model.editQueued(key, index: 0, delete: true)
         let edits = hub.sent("POST", "/api/v1/sessions/m/s/queue")
         #expect(edits.count == 1)
-        let editJSON = try #require(JSONSerialization.jsonObject(with: #require(edits.first?.body)) as? [String: Any])
+        let editBody = try #require(edits.first?.body)
+        let editJSON = try #require(JSONSerialization.jsonObject(with: editBody) as? [String: Any])
         #expect(editJSON["keep"] as? [Int] == [1], "delete index 0 keeps index 1")
         #expect(editJSON["expected_queue"] == nil, "only Codex sends expected_queue")
         #expect(model.toast?.style != .error, "\(String(describing: model.toast?.message))")
@@ -219,7 +220,8 @@ struct QueueSteerTests {
         await model.moveQueued(key, index: 0, by: 1)
         let moves = hub.sent("POST", "/api/v1/sessions/m/s/queue")
         #expect(moves.count == 2)
-        let moveJSON = try #require(JSONSerialization.jsonObject(with: #require(moves.last?.body)) as? [String: Any])
+        let moveBody = try #require(moves.last?.body)
+        let moveJSON = try #require(JSONSerialization.jsonObject(with: moveBody) as? [String: Any])
         #expect(moveJSON["keep"] as? [Int] == [1, 0], "moving the first row down reverses the two")
     }
 
