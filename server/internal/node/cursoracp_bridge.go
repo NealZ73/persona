@@ -142,6 +142,12 @@ func (rh *RuntimeHost) runCursorACPBridge(ctx context.Context) error {
 		logf = rh.logger.Printf
 	}
 	b := newCursorACPBridge(home, bridgeEnd, logf)
+	b.nodeInfo = func() (bin, dir string) {
+		if n := rh.current(); n != nil {
+			return n.bin, n.dir
+		}
+		return "", ""
+	}
 	rh.cursorACP.mu.Lock()
 	defMode := rh.cursorACP.defaultMode
 	if defMode == "" {
@@ -172,6 +178,7 @@ type cursorACPBridge struct {
 	conn     io.ReadWriteCloser
 	peer     *rpc.Peer
 	logf     func(format string, args ...any)
+	nodeInfo func() (bin, dir string)
 	instance string
 	version  string
 
@@ -185,6 +192,7 @@ type cursorACPBridge struct {
 	kept        map[string]bool
 	hubUp       bool
 	pushed      string
+	pushedPIDs  string
 }
 
 type cursorACPQueuedPrompt struct {
@@ -760,6 +768,7 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 		cwd,
 		model,
 		b.version,
+		b.extraProcEnv(""),
 		func(method string, raw json.RawMessage) { b.handleACPNotify(s, method, raw) },
 		func(rctx context.Context, method string, raw json.RawMessage) (any, *acpRPCError) {
 			return b.handleACPRequest(rctx, s, method, raw)
@@ -774,7 +783,7 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 	callCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	err = proc.Call(callCtx, "session/new", map[string]any{
 		"cwd":        cwd,
-		"mcpServers": []any{},
+		"mcpServers": b.buildMCPServers(""),
 	}, &newRes)
 	cancel()
 	if err != nil {
@@ -837,9 +846,11 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 	b.sessions[sid] = s
 	b.mu.Unlock()
 
-	// Publish the session row BEFORE starting the first prompt so RuntimeHost
-	// already recognizes ownership if the first turn immediately raises a card.
+	// Publish the session row and worker PID BEFORE starting the first prompt so RuntimeHost
+	// already recognizes ownership and process-tree attribution if the first turn immediately
+	// raises a card or invokes Persona MCP / CLI tools.
 	b.refresh(true)
+	b.publishSessionPIDs()
 
 	if strings.TrimSpace(p.Prompt) != "" || len(p.Images) > 0 {
 		if _, err := b.enqueuePrompt(s, p.Prompt, p.Images); err != nil {
@@ -938,6 +949,7 @@ func (b *cursorACPBridge) handleClose(_ context.Context, params json.RawMessage)
 	s.status = proto.StatusOffline
 	s.closedExplicitly = true
 	s.mu.Unlock()
+	b.publishSessionPIDs()
 	b.refresh(true)
 	return map[string]any{"ok": true}, nil
 }
@@ -1264,6 +1276,7 @@ func (b *cursorACPBridge) ensureLoaded(ctx context.Context, s *cursorACPSession)
 		cwd,
 		model,
 		b.version,
+		b.extraProcEnv(s.id),
 		func(method string, raw json.RawMessage) { b.handleACPNotify(s, method, raw) },
 		func(rctx context.Context, method string, raw json.RawMessage) (any, *acpRPCError) {
 			return b.handleACPRequest(rctx, s, method, raw)
@@ -1288,13 +1301,14 @@ func (b *cursorACPBridge) ensureLoaded(ctx context.Context, s *cursorACPSession)
 	s.toolCalls = make(map[string]*cursorACPToolCall)
 	s.closedExplicitly = false
 	s.mu.Unlock()
+	b.publishSessionPIDs()
 
 	var loadRes acpSessionLoadResult
 	loadCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	err = proc.Call(loadCtx, "session/load", map[string]any{
 		"sessionId":  uuid,
 		"cwd":        cwd,
-		"mcpServers": []any{},
+		"mcpServers": b.buildMCPServers(s.id),
 	}, &loadRes)
 	cancel()
 	if err != nil {
@@ -1309,6 +1323,7 @@ func (b *cursorACPBridge) ensureLoaded(ctx context.Context, s *cursorACPSession)
 		s.mu.Unlock()
 		proc.Close()
 		lock.Release()
+		b.publishSessionPIDs()
 		return err
 	}
 
@@ -2464,6 +2479,7 @@ func (b *cursorACPBridge) reclaimIfIdle(s *cursorACPSession) {
 	s.mu.Unlock()
 	proc.Close()
 	lock.Release()
+	b.publishSessionPIDs()
 	b.wakeSoon()
 }
 
@@ -2523,7 +2539,92 @@ func (b *cursorACPBridge) onProcExit(s *cursorACPSession, _ error) {
 	if lock != nil {
 		lock.Release()
 	}
+	b.publishSessionPIDs()
 	b.wakeSoon()
+}
+
+func (b *cursorACPBridge) resolveNodeInfo() (bin, dir string) {
+	if b.nodeInfo != nil {
+		bin, dir = b.nodeInfo()
+	}
+	return strings.TrimSpace(bin), strings.TrimSpace(dir)
+}
+
+func (b *cursorACPBridge) extraProcEnv(sessionID string) map[string]string {
+	_, dir := b.resolveNodeInfo()
+	out := map[string]string{}
+	if dir != "" {
+		out["PERSONA_HOME"] = dir
+	}
+	if strings.TrimSpace(sessionID) != "" {
+		out["PERSONA_SESSION_ID"] = strings.TrimSpace(sessionID)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// buildMCPServers returns the ACP stdio MCP server configuration injecting Persona's
+// `personad mcp` server into Cursor ACP sessions (both session/new and session/load).
+func (b *cursorACPBridge) buildMCPServers(sessionID string) []map[string]any {
+	bin, dir := b.resolveNodeInfo()
+	if bin == "" {
+		return []map[string]any{}
+	}
+	env := make([]map[string]string, 0, 2)
+	if dir != "" {
+		env = append(env, map[string]string{"name": "PERSONA_HOME", "value": dir})
+	}
+	if sid := strings.TrimSpace(sessionID); sid != "" {
+		env = append(env, map[string]string{"name": "PERSONA_SESSION_ID", "value": sid})
+	}
+	return []map[string]any{
+		{
+			"name":    "persona",
+			"command": bin,
+			"args":    []string{"mcp"},
+			"env":     env,
+		},
+	}
+}
+
+// publishSessionPIDs notifies RuntimeHost of every live per-session cursor-agent acp worker PID
+// so node-side caller attribution (clicall.go / hooks.go) can verify descendant CLI and MCP calls.
+func (b *cursorACPBridge) publishSessionPIDs() {
+	b.mu.Lock()
+	peer := b.peer
+	sessions := make([]*cursorACPSession, 0, len(b.sessions))
+	for _, s := range b.sessions {
+		sessions = append(sessions, s)
+	}
+	b.mu.Unlock()
+	if peer == nil {
+		return
+	}
+	pids := make(map[string]int, len(sessions))
+	for _, s := range sessions {
+		s.mu.Lock()
+		proc := s.proc
+		sid := s.id
+		s.mu.Unlock()
+		if sid != "" && proc != nil && proc.Alive() && proc.pid > 1 {
+			pids[sid] = proc.pid
+		}
+	}
+	raw, err := json.Marshal(pids)
+	if err != nil {
+		return
+	}
+	key := string(raw)
+	b.mu.Lock()
+	if key == b.pushedPIDs {
+		b.mu.Unlock()
+		return
+	}
+	b.pushedPIDs = key
+	b.mu.Unlock()
+	_ = peer.Notify("runtime.session_pids", map[string]any{"pids": pids})
 }
 
 // askPermissionCard forwards a permission card to RuntimeHost while registering it on the

@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -100,10 +101,14 @@ func findCursorAgentExecutable() string {
 // cursorACPEnv returns os.Environ() with terminal pane variables stripped so
 // ~/.cursor/hooks.json -> `personad hook --cursor` treats the ACP process as non-pane.
 func cursorACPEnv(base []string) []string {
+	return cursorACPEnvWithExtras(base, nil)
+}
+
+func cursorACPEnvWithExtras(base []string, extras map[string]string) []string {
 	if base == nil {
 		base = os.Environ()
 	}
-	out := make([]string, 0, len(base))
+	out := make([]string, 0, len(base)+len(extras))
 	for _, kv := range base {
 		k, _, ok := strings.Cut(kv, "=")
 		if !ok {
@@ -113,7 +118,24 @@ func cursorACPEnv(base []string) []string {
 		case "HERDR_PANE_ID", "HC_TERMINAL_ID", "TMUX_PANE":
 			continue
 		}
+		if len(extras) > 0 {
+			if _, override := extras[k]; override {
+				continue
+			}
+		}
 		out = append(out, kv)
+	}
+	if len(extras) > 0 {
+		keys := make([]string, 0, len(extras))
+		for k, v := range extras {
+			if k != "" && v != "" {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			out = append(out, k+"="+extras[k])
+		}
 	}
 	return out
 }
@@ -360,6 +382,7 @@ type cursorACPProc struct {
 func startCursorACPProc(
 	parent context.Context,
 	cwd, model, version string,
+	extraEnv map[string]string,
 	onNotify func(method string, params json.RawMessage),
 	onRequest func(ctx context.Context, method string, params json.RawMessage) (any, *acpRPCError),
 	onExit func(err error),
@@ -373,7 +396,7 @@ func startCursorACPProc(
 	if cwd != "" {
 		cmd.Dir = cwd
 	}
-	cmd.Env = cursorACPEnv(cmd.Env)
+	cmd.Env = cursorACPEnvWithExtras(cmd.Env, extraEnv)
 	cmd.SysProcAttr = osproc.GroupAttr()
 
 	stdin, err := cmd.StdinPipe()

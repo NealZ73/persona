@@ -238,9 +238,17 @@ func runFakeCursorACPServer() {
 				return
 			}
 			var p struct {
-				Cwd string `json:"cwd"`
+				Cwd        string           `json:"cwd"`
+				MCPServers []map[string]any `json:"mcpServers"`
 			}
 			_ = json.Unmarshal(msg.Params, &p)
+			appendCursorACPTrace(traceFile, map[string]any{
+				"event":        "session/new",
+				"cwd":          p.Cwd,
+				"pid":          os.Getpid(),
+				"persona_home": os.Getenv("PERSONA_HOME"),
+				"mcpServers":   p.MCPServers,
+			})
 			uuid := "11111111-2222-4333-8444-555555555555"
 			if fixed := os.Getenv("FAKE_CURSOR_ACP_UUID"); fixed == "random" {
 				pid := uint32(os.Getpid())
@@ -340,8 +348,9 @@ func runFakeCursorACPServer() {
 				return
 			}
 			var p struct {
-				SessionID string `json:"sessionId"`
-				Cwd       string `json:"cwd"`
+				SessionID  string           `json:"sessionId"`
+				Cwd        string           `json:"cwd"`
+				MCPServers []map[string]any `json:"mcpServers"`
 			}
 			_ = json.Unmarshal(msg.Params, &p)
 			st := loadSession(p.SessionID)
@@ -356,7 +365,14 @@ func runFakeCursorACPServer() {
 			sessionMu.Lock()
 			curSession = st
 			sessionMu.Unlock()
-			appendCursorACPTrace(traceFile, map[string]any{"event": "session/load", "sessionId": p.SessionID})
+			appendCursorACPTrace(traceFile, map[string]any{
+				"event":              "session/load",
+				"sessionId":          p.SessionID,
+				"pid":                os.Getpid(),
+				"persona_home":       os.Getenv("PERSONA_HOME"),
+				"persona_session_id": os.Getenv("PERSONA_SESSION_ID"),
+				"mcpServers":         p.MCPServers,
+			})
 			// Replay history via session/update before returning.
 			for _, ev := range st.History {
 				send(map[string]any{
