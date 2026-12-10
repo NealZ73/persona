@@ -371,8 +371,9 @@ type cursorACPProc struct {
 	closed  bool
 	closeErr error
 
-	stderrMu  sync.Mutex
-	stderrBuf bytes.Buffer
+	stderrMu   sync.Mutex
+	stderrBuf  bytes.Buffer
+	stderrDone chan struct{}
 
 	onNotify  func(method string, params json.RawMessage)
 	onRequest func(ctx context.Context, method string, params json.RawMessage) (any, *acpRPCError)
@@ -435,9 +436,10 @@ func startCursorACPProc(
 		pid:       cmd.Process.Pid,
 		pending:   make(map[int64]chan acpRPCMessage),
 		onNotify:  onNotify,
-		onRequest: onRequest,
-		onExit:    onExit,
-		done:      make(chan struct{}),
+		onRequest:  onRequest,
+		onExit:     onExit,
+		stderrDone: make(chan struct{}),
+		done:       make(chan struct{}),
 	}
 
 	go p.readStderr(stderr)
@@ -463,8 +465,12 @@ func startCursorACPProc(
 		},
 	}
 	if err := p.Call(initCtx, "initialize", initParams, &initRes); err != nil {
-		tail := p.stderrTail()
 		p.Close()
+		select {
+		case <-p.stderrDone:
+		case <-time.After(150 * time.Millisecond):
+		}
+		tail := p.stderrTail()
 		if isACPAuthError(err) {
 			return nil, acpInitializeResult{}, fmt.Errorf("%w: %v", errCursorACPAuthRequired, err)
 		}
@@ -488,6 +494,7 @@ func isUnknownACPSubcommand(stderr string) bool {
 }
 
 func (p *cursorACPProc) readStderr(r io.Reader) {
+	defer close(p.stderrDone)
 	buf := make([]byte, 4096)
 	for {
 		n, err := r.Read(buf)
@@ -556,6 +563,7 @@ func (p *cursorACPProc) readLoop(ctx context.Context, stdout io.Reader) {
 			}
 		}
 	}
+	<-p.stderrDone
 	waitErr := p.cmd.Wait()
 	scanErr := sc.Err()
 	exitErr := waitErr
