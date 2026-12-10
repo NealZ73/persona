@@ -783,7 +783,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		if err == nil && len(out) > 0 {
 			_ = json.Unmarshal(out, &res)
 		}
-		if err != nil && !isInbox && !isGuest && h.agent() == agyAgent && p.PermissionMode == "auto" && isAgyAutoModeUnavailableErr(err) {
+		if err != nil && !isInbox && !isGuest && (h.agent() == agyAgent || h.agent() == cursorAgent) && p.PermissionMode == "auto" && isRuntimeAutoModeUnavailableErr(h.agent(), err) {
 			fallbackParams := maps.Clone(modeParams)
 			fallbackParams["permission_mode"] = proto.ModeBypass
 			out, err = call("session.modes", fallbackParams)
@@ -796,9 +796,12 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			n.closeUnattestedRuntimeSession(ctx, h, p.SessionID)
 			return nil, errors.New("guest runtime session escalated permission mode"), true
 		}
-		if err == nil && h.agent() == agyAgent && p.PermissionMode != "" {
-			h.clearPendingPlanMode(p.SessionID)
-			effectiveMode := p.PermissionMode
+		effectiveMode := res.PermissionMode
+		if err == nil && (h.agent() == agyAgent || h.agent() == cursorAgent) && p.PermissionMode != "" {
+			if h.agent() == agyAgent {
+				h.clearPendingPlanMode(p.SessionID)
+			}
+			effectiveMode = p.PermissionMode
 			if res.PermissionMode != "" && slices.Contains(permissionModes, res.PermissionMode) {
 				if (!isInbox && !isGuest) || (isGuest && res.PermissionMode == proto.ModeDefault) ||
 					(isInbox && res.PermissionMode != "auto" && res.PermissionMode != proto.ModePlan && (p.PermissionMode == proto.ModeBypass || res.PermissionMode != proto.ModeBypass)) {
@@ -818,7 +821,10 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				})
 			}
 		}
-		return okResult(err), err, true
+		if err != nil {
+			return nil, err, true
+		}
+		return runtimeModesResult(out, p.PermissionMode, effectiveMode), nil, true
 	case "session.queue.edit":
 		if !caps.QueueEdit || strings.Contains(p.SessionID, subagentSep) {
 			return nil, errRuntimeUnsupported(label, "这个操作"), true
@@ -1256,4 +1262,42 @@ func (n *Node) processRuntimeItemsPayload(sessionID string, raw json.RawMessage,
 		return raw
 	}
 	return out
+}
+
+// isRuntimeAutoModeUnavailableErr reports whether a runtime rejected permission_mode=auto because auto mode is
+// unsupported or unavailable (so ordinary non-inbox/non-guest sessions may fall back to bypassPermissions).
+func isRuntimeAutoModeUnavailableErr(agent string, err error) bool {
+	if isAgyAutoModeUnavailableErr(err) {
+		return true
+	}
+	if err == nil || agent != cursorAgent {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unsupported permission mode: auto")
+}
+
+// runtimeModesResult builds the node's session.modes reply for a runtime call, preserving any fields returned by the
+// runtime (model, effort, permission_mode) and adding applied/changed metadata so the hub and apps see the effective
+// mode rather than an empty {"ok":true}.
+func runtimeModesResult(out json.RawMessage, requestedMode, resolvedMode string) map[string]any {
+	reply := map[string]any{}
+	if len(out) > 0 {
+		_ = json.Unmarshal(out, &reply)
+	}
+	reply["ok"] = true
+	effectiveMode := strings.TrimSpace(resolvedMode)
+	if effectiveMode == "" {
+		effectiveMode = strings.TrimSpace(requestedMode)
+	}
+	if effectiveMode != "" {
+		reply["permission_mode"] = effectiveMode
+		if _, has := reply["applied"]; !has {
+			reply["applied"] = "now"
+		}
+		if _, has := reply["changed"]; !has {
+			reply["changed"] = true
+		}
+	}
+	return reply
 }

@@ -307,11 +307,12 @@ func normalizeRuntimeRowsWithForkDenied(h *runtimeConn, list []proto.Session, pr
 			s.Efforts = nil
 		}
 		// The permission modes it lists for an agent that is not Claude Code (#8261) go with its modes too, and only where
-		// the apps' Claude Code chips do not stand (claudeModes) — except Antigravity (agy), which keeps capabilities.modes
-		// true while advertising a narrower permission_modes subset when a native mode (such as auto) is unavailable.
+		// the apps' Claude Code chips do not stand (claudeModes) — except Antigravity (agy) and Cursor (cursor), which keep
+		// capabilities.modes true while advertising a narrower permission_modes subset when a native mode (such as auto) is
+		// unavailable.
 		claudeModes := modes && runtimeModes(caps.Modes, rt, agent, s)
 		permissionModes := own.PermissionModes
-		if !modes || (claudeModes && s.Agent != agyAgent && agent != agyAgent) {
+		if !modes || (claudeModes && s.Agent != agyAgent && agent != agyAgent && s.Agent != cursorAgent && agent != cursorAgent) {
 			permissionModes = 0
 		}
 		rowCaps := proto.SessionCapabilities{Read: true, Send: canSend, Interrupt: caps.Interrupt, Approve: true,

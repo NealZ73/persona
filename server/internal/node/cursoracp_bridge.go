@@ -192,6 +192,14 @@ type cursorACPQueuedPrompt struct {
 	images []proto.Image
 }
 
+type cursorACPPendingPerm struct {
+	cardID    string
+	toolName  string
+	toolInput json.RawMessage
+	cwd       string
+	approve   func()
+}
+
 type cursorACPSession struct {
 	id   string // cursor-cli-<uuid>
 	uuid string // lowercase native UUID
@@ -206,6 +214,8 @@ type cursorACPSession struct {
 	dir              string // <cursorRoot>/acp-sessions/<uuid>
 	storeDB          string // <dir>/store.db
 	mode             string // Persona permission_mode: default, acceptEdits, plan, bypassPermissions
+	acpMode          string // Last known ACP modeId on active proc: "agent" or "plan"
+	modeGen          uint64 // Monotonic counter incremented on explicit mode updates
 	model            string
 	effort           string
 	modelConfigID    string
@@ -229,9 +239,10 @@ type cursorACPSession struct {
 	idleTimer  *time.Timer
 	turnCtx    context.Context
 	turnCancel context.CancelFunc
-	busy       bool
-	activeAsks int
-	watched    bool
+	busy         bool
+	activeAsks   int
+	pendingPerms map[string]*cursorACPPendingPerm
+	watched      bool
 
 	loading    bool
 	loaded     bool
@@ -567,7 +578,7 @@ func (s *cursorACPSession) rowMap() map[string]any {
 		"status":           status,
 		"updated_at":       s.updatedAt.UTC().Format(time.RFC3339),
 		"permission_mode":  cmp.Or(s.mode, proto.ModeDefault),
-		"permission_modes": cursorACPPermissionModes,
+		"bypass_available": true,
 	}
 	if s.rev > 0 {
 		row["rev"] = s.rev
@@ -597,6 +608,10 @@ func (s *cursorACPSession) rowMap() map[string]any {
 			"model":     false,
 		}
 		row["read_only_reason"] = fmt.Sprintf("Open in another process (pid %d)", s.externalOpenPID)
+	} else {
+		row["capabilities"] = map[string]any{
+			"permission_modes": cursorACPPermissionModes,
+		}
 	}
 	return row
 }
@@ -760,6 +775,9 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 	s.loaded = true
 	s.historyGen = 1
 	s.applySessionMetadataLocked(newRes.Modes, newRes.Models, newRes.ConfigOptions)
+	if s.acpMode == "" {
+		s.acpMode = "agent"
+	}
 	s.persistStateLocked()
 	s.mu.Unlock()
 
@@ -966,19 +984,25 @@ func (b *cursorACPBridge) handleModes(ctx context.Context, params json.RawMessag
 	if err != nil {
 		return nil, err
 	}
-	if err := b.ensureLoaded(ctx, s); err != nil {
-		return nil, mapCursorACPError(err)
-	}
+	var mode string
 	if p.PermissionMode != "" {
-		mode := normalizeCursorACPMode(p.PermissionMode)
+		mode = normalizeCursorACPMode(p.PermissionMode)
 		if !cursorACPPermissionModes.Has(mode) {
 			return nil, &rpc.Error{Code: "unsupported", Message: "unsupported permission mode: " + p.PermissionMode}
 		}
+	}
+	wantModelOrEffort := strings.TrimSpace(p.Model) != "" || strings.TrimSpace(p.Effort) != ""
+	if wantModelOrEffort {
+		if err := b.ensureLoaded(ctx, s); err != nil {
+			return nil, mapCursorACPError(err)
+		}
+	}
+	if mode != "" {
 		if err := b.applySessionMode(ctx, s, mode); err != nil {
 			return nil, mapCursorACPError(err)
 		}
 	}
-	if strings.TrimSpace(p.Model) != "" || strings.TrimSpace(p.Effort) != "" {
+	if wantModelOrEffort {
 		if err := b.applySessionModelAndEffort(ctx, s, strings.TrimSpace(p.Model), strings.TrimSpace(p.Effort)); err != nil {
 			return nil, mapCursorACPError(err)
 		}
@@ -990,7 +1014,9 @@ func (b *cursorACPBridge) handleModes(ctx context.Context, params json.RawMessag
 	s.mu.Lock()
 	res := map[string]any{
 		"ok":              true,
-		"permission_mode": s.mode,
+		"applied":         "now",
+		"changed":         true,
+		"permission_mode": cmp.Or(s.mode, proto.ModeDefault),
 		"model":           s.model,
 		"effort":          s.effort,
 	}
@@ -1157,6 +1183,7 @@ func (b *cursorACPBridge) ensureLoaded(ctx context.Context, s *cursorACPSession)
 	dir := s.dir
 	storeDB := s.storeDB
 	desiredMode := s.mode
+	modeGen := s.modeGen
 	s.mu.Unlock()
 
 	// Cross-process guard 1: check whether an external process already has store.db open.
@@ -1240,7 +1267,13 @@ func (b *cursorACPBridge) ensureLoaded(ctx context.Context, s *cursorACPSession)
 		loadedACPMode = strings.TrimSpace(loadRes.Modes.CurrentModeID)
 	}
 	s.applySessionMetadataLocked(loadRes.Modes, loadRes.Models, loadRes.ConfigOptions)
-	if desiredMode != "" {
+	if s.acpMode == "" {
+		s.acpMode = cmp.Or(loadedACPMode, "agent")
+	}
+	if s.modeGen != modeGen && s.mode != "" {
+		// A mode change landed while session/load was in flight; preserve the newer mode.
+		desiredMode = s.mode
+	} else if desiredMode != "" {
 		s.mode = desiredMode
 	} else if s.mode == "" {
 		s.mode = proto.ModeDefault
@@ -1250,14 +1283,8 @@ func (b *cursorACPBridge) ensureLoaded(ctx context.Context, s *cursorACPSession)
 	}
 	s.mu.Unlock()
 
-	// Re-apply Persona's mode, model, and effort if they differ from ACP's restored defaults.
-	wantACPMode := "agent"
-	if desiredMode == proto.ModePlan {
-		wantACPMode = "plan"
-	}
-	if desiredMode != "" && (desiredMode == proto.ModePlan || (loadedACPMode != "" && loadedACPMode != wantACPMode)) {
-		_ = b.applySessionMode(ctx, s, desiredMode)
-	}
+	// Re-apply ACP's mode (agent vs plan) if Persona's current mode differs from ACP's restored mode.
+	_ = b.syncACPMode(ctx, s)
 	if model != "" || effort != "" {
 		if err := b.applySessionModelAndEffort(ctx, s, model, effort); err != nil {
 			b.logf("cursor-acp %s: re-apply model=%q effort=%q after load: %v", s.id, model, effort, err)
@@ -1280,11 +1307,14 @@ func (s *cursorACPSession) persistStateLocked() {
 }
 
 func (s *cursorACPSession) applySessionMetadataLocked(modes *acpModesState, models *acpModelsState, opts []acpConfigOption) {
-	if modes != nil && modes.CurrentModeID != "" && s.mode == "" {
-		if modes.CurrentModeID == "plan" {
-			s.mode = proto.ModePlan
-		} else {
-			s.mode = proto.ModeDefault
+	if modes != nil && modes.CurrentModeID != "" {
+		s.acpMode = strings.TrimSpace(modes.CurrentModeID)
+		if s.mode == "" {
+			if s.acpMode == "plan" {
+				s.mode = proto.ModePlan
+			} else {
+				s.mode = proto.ModeDefault
+			}
 		}
 	}
 	if models != nil {
@@ -1565,20 +1595,67 @@ func (b *cursorACPBridge) applySessionModelAndEffort(ctx context.Context, s *cur
 	return nil
 }
 
-func (b *cursorACPBridge) applySessionMode(ctx context.Context, s *cursorACPSession, mode string) error {
-	mode = normalizeCursorACPMode(mode)
-	acpMode := "agent"
-	if mode == proto.ModePlan {
-		acpMode = "plan"
+func cursorACPModeID(mode string) string {
+	if normalizeCursorACPMode(mode) == proto.ModePlan {
+		return "plan"
 	}
+	return "agent"
+}
+
+func (b *cursorACPBridge) syncACPMode(ctx context.Context, s *cursorACPSession) error {
 	s.mu.Lock()
 	proc := s.proc
 	uuid := s.uuid
+	prevACPMode := s.acpMode
+	wantACPMode := cursorACPModeID(s.mode)
+	s.mu.Unlock()
+	if proc == nil || !proc.Alive() || prevACPMode == wantACPMode {
+		return nil
+	}
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	err := proc.Call(cctx, "session/set_mode", map[string]any{
+		"sessionId": uuid,
+		"modeId":    wantACPMode,
+	}, nil)
+	cancel()
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	if s.proc == proc {
+		s.acpMode = wantACPMode
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+func (b *cursorACPBridge) applySessionMode(ctx context.Context, s *cursorACPSession, mode string) error {
+	mode = normalizeCursorACPMode(mode)
+	acpMode := cursorACPModeID(mode)
+	s.mu.Lock()
+	proc := s.proc
+	uuid := s.uuid
+	prevACPMode := s.acpMode
 	s.mode = mode
+	s.modeGen++
 	s.rev++
 	s.persistStateLocked()
+	var toApprove []*cursorACPPendingPerm
+	for _, p := range s.pendingPerms {
+		if cursorACPAutoApprove(mode, p.toolName, p.toolInput, p.cwd, b.home) {
+			toApprove = append(toApprove, p)
+		}
+	}
 	s.mu.Unlock()
-	if proc != nil && proc.Alive() {
+
+	for _, p := range toApprove {
+		p.approve()
+	}
+
+	// Only call ACP session/set_mode when the ACP mode ("agent" vs "plan") actually changes.
+	// default, acceptEdits, and bypassPermissions all run in ACP "agent" mode, so skipping the
+	// redundant RPC avoids deadlocking or timing out while cursor-agent acp is mid-turn.
+	if proc != nil && proc.Alive() && prevACPMode != acpMode {
 		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		err := proc.Call(cctx, "session/set_mode", map[string]any{
 			"sessionId": uuid,
@@ -1588,6 +1665,11 @@ func (b *cursorACPBridge) applySessionMode(ctx context.Context, s *cursorACPSess
 		if err != nil {
 			return err
 		}
+		s.mu.Lock()
+		if s.proc == proc {
+			s.acpMode = acpMode
+		}
+		s.mu.Unlock()
 	}
 	return nil
 }
@@ -2182,6 +2264,7 @@ func (b *cursorACPBridge) reclaimIfIdle(s *cursorACPSession) {
 	lock := s.lock
 	s.proc = nil
 	s.lock = nil
+	s.acpMode = ""
 	s.cancelIdleTimerLocked()
 	if s.status == proto.StatusWorking || s.status == proto.StatusBlocked {
 		s.status = proto.StatusIdle
@@ -2201,6 +2284,7 @@ func (s *cursorACPSession) stopWorker() {
 	cancel := s.turnCancel
 	s.proc = nil
 	s.lock = nil
+	s.acpMode = ""
 	s.turnCancel = nil
 	s.busy = false
 	s.queued = nil
@@ -2222,6 +2306,7 @@ func (b *cursorACPBridge) onProcExit(s *cursorACPSession, _ error) {
 	lock := s.lock
 	s.proc = nil
 	s.lock = nil
+	s.acpMode = ""
 	s.cancelIdleTimerLocked()
 	var flushed []proto.Item
 	if !s.loading {
@@ -2247,6 +2332,72 @@ func (b *cursorACPBridge) onProcExit(s *cursorACPSession, _ error) {
 		lock.Release()
 	}
 	b.wakeSoon()
+}
+
+// askPermissionCard forwards a permission card to RuntimeHost while registering it on the
+// session so a concurrent switch to bypassPermissions (or acceptEdits) can auto-approve it
+// immediately with allow-once and cancel the stale card on the hub.
+func (b *cursorACPBridge) askPermissionCard(
+	ctx context.Context,
+	s *cursorACPSession,
+	req map[string]any,
+	cardID, toolName string,
+	toolInput json.RawMessage,
+	cwd string,
+) (proto.Resolution, error) {
+	askCtx, cancel := context.WithTimeout(ctx, cursorACPAskTimeout)
+	defer cancel()
+
+	var autoApproved atomic.Bool
+	pending := &cursorACPPendingPerm{
+		cardID:    cardID,
+		toolName:  toolName,
+		toolInput: toolInput,
+		cwd:       cwd,
+		approve: func() {
+			if autoApproved.CompareAndSwap(false, true) {
+				cancel()
+			}
+		},
+	}
+
+	s.mu.Lock()
+	if cursorACPAutoApprove(s.mode, toolName, toolInput, cwd, b.home) {
+		s.mu.Unlock()
+		return proto.Resolution{Allow: proto.Bool(true)}, nil
+	}
+	if s.pendingPerms == nil {
+		s.pendingPerms = make(map[string]*cursorACPPendingPerm)
+	}
+	s.pendingPerms[cardID] = pending
+	s.activeAsks++
+	s.cancelIdleTimerLocked()
+	s.mu.Unlock()
+	b.refresh(true)
+
+	defer func() {
+		s.mu.Lock()
+		delete(s.pendingPerms, cardID)
+		if s.activeAsks > 0 {
+			s.activeAsks--
+		}
+		s.mu.Unlock()
+		b.refresh(true)
+	}()
+
+	var res proto.Resolution
+	err := b.peer.Call(askCtx, "interaction.create", map[string]any{"interaction": req}, &res)
+	if autoApproved.Load() {
+		if err != nil || res.Allow == nil {
+			_ = b.peer.Notify("interaction.cancel", map[string]any{"id": cardID})
+			return proto.Resolution{Allow: proto.Bool(true)}, nil
+		}
+		return res, nil
+	}
+	if err != nil {
+		return proto.Resolution{Dismiss: true}, err
+	}
+	return res, nil
 }
 
 // askCard forwards an interaction card (permission, question, or plan) to RuntimeHost
@@ -2380,7 +2531,7 @@ func extractACPToolResultText(rawOutput, content json.RawMessage) string {
 
 func normalizeCursorACPMode(mode string) string {
 	switch strings.TrimSpace(mode) {
-	case "", proto.ModeDefault, "auto":
+	case "", proto.ModeDefault:
 		return proto.ModeDefault
 	case "acceptEdits", "accept-edits":
 		return "acceptEdits"

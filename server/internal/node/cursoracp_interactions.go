@@ -536,7 +536,7 @@ func (b *cursorACPBridge) handleACPPermission(ctx context.Context, s *cursorACPS
 		"always_label": alwaysLabel,
 	}
 
-	res, err := b.askCard(ctx, s, req)
+	res, err := b.askPermissionCard(ctx, s, req, cardID, toolName, toolInput, cwd)
 	if err != nil {
 		return acpPermissionCancelled(), nil
 	}
