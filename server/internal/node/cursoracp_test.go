@@ -203,6 +203,8 @@ func runFakeCursorACPServer() {
 		return &st
 	}
 
+	cancelCh := make(chan struct{}, 16)
+
 	handleClientRequest := func(msg acpRPCMessage) {
 		replyOK := func(res any) {
 			send(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": res})
@@ -623,6 +625,15 @@ func runFakeCursorACPServer() {
 					})
 				}
 
+			case strings.Contains(text, "HOLD_UNTIL_CANCEL"):
+				select {
+				case <-cancelCh:
+				case <-time.After(10 * time.Second):
+				}
+				saveSession(st)
+				replyOK(map[string]any{"stopReason": "cancelled"})
+				return
+
 			default:
 				replyText := "echo:" + text
 				chunk := map[string]any{
@@ -657,6 +668,10 @@ func runFakeCursorACPServer() {
 		}
 		if msg.Method == "session/cancel" {
 			appendCursorACPTrace(traceFile, map[string]any{"event": "session/cancel"})
+			select {
+			case cancelCh <- struct{}{}:
+			default:
+			}
 			continue
 		}
 		if len(msg.ID) > 0 {

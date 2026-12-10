@@ -252,6 +252,7 @@ type cursorACPSession struct {
 	idleTimer  *time.Timer
 	turnCtx    context.Context
 	turnCancel context.CancelFunc
+	turnDone   chan struct{}
 	busy         bool
 	activeAsks   int
 	pendingPerms map[string]*cursorACPPendingPerm
@@ -337,15 +338,17 @@ func (b *cursorACPBridge) run(ctx context.Context, version string) error {
 		"version":  version,
 		"instance": b.instance,
 		"caps": map[string]any{
-			"start":       true,
-			"send":        true,
-			"interrupt":   true,
-			"close":       true,
-			"modes":       true,
-			"model":       true,
-			"keep_always": true,
-			"readonly":    true,
-			"history":     true,
+			"start":          true,
+			"send":           true,
+			"interrupt":      true,
+			"close":          true,
+			"modes":          true,
+			"model":          true,
+			"keep_always":    true,
+			"readonly":       true,
+			"history":        true,
+			"queue_edit":     true,
+			"queue_send_now": true,
 		},
 	}
 	var helloRes struct {
@@ -613,15 +616,20 @@ func (s *cursorACPSession) rowMap() map[string]any {
 	if s.plan != nil {
 		row["plan"] = s.plan
 	}
+	if queued := s.queuedTextsLocked(); len(queued) > 0 {
+		row["queued"] = queued
+	}
 	if s.externalOpenPID > 0 {
 		row["capabilities"] = map[string]any{
-			"read":      true,
-			"send":      false,
-			"interrupt": false,
-			"approve":   false,
-			"close":     false,
-			"modes":     false,
-			"model":     false,
+			"read":           true,
+			"send":           false,
+			"interrupt":      false,
+			"approve":        false,
+			"close":          false,
+			"modes":          false,
+			"model":          false,
+			"queue_edit":     false,
+			"queue_send_now": false,
 		}
 		row["read_only_reason"] = fmt.Sprintf("Open in another process (pid %d)", s.externalOpenPID)
 	} else {
@@ -630,6 +638,17 @@ func (s *cursorACPSession) rowMap() map[string]any {
 		}
 	}
 	return row
+}
+
+func (s *cursorACPSession) queuedTextsLocked() []string {
+	if len(s.queued) == 0 {
+		return nil
+	}
+	out := make([]string, len(s.queued))
+	for i, q := range s.queued {
+		out[i] = q.text
+	}
+	return out
 }
 
 // request handles RPC calls from RuntimeHost / Node.
@@ -653,6 +672,10 @@ func (b *cursorACPBridge) request(ctx context.Context, method string, params jso
 		return b.handleWatch(ctx, params, false)
 	case "session.modes":
 		return b.handleModes(ctx, params)
+	case "session.queue.edit":
+		return b.handleQueueEdit(ctx, params)
+	case "session.queue.send_now":
+		return b.handleQueueSendNow(ctx, params)
 	case "sessions.history":
 		return b.handleHistory(ctx, params)
 	default:
@@ -907,6 +930,38 @@ func (b *cursorACPBridge) handleSend(ctx context.Context, params json.RawMessage
 	return map[string]any{"ok": true}, nil
 }
 
+func (b *cursorACPBridge) cancelActiveTurn(s *cursorACPSession) {
+	s.mu.Lock()
+	proc := s.proc
+	uuid := s.uuid
+	cancel := s.turnCancel
+	done := s.turnDone
+	s.mu.Unlock()
+	if proc != nil && proc.Alive() {
+		_ = proc.Notify("session/cancel", map[string]any{"sessionId": uuid})
+		if cancel != nil {
+			// Give the ACP subprocess a brief grace window to finish the active
+			// session/prompt cleanly with stopReason=cancelled so the next queued
+			// prompt never races with an in-flight cancel.
+			if done != nil {
+				go func() {
+					select {
+					case <-done:
+					case <-time.After(300 * time.Millisecond):
+						cancel()
+					}
+				}()
+			} else {
+				cancel()
+			}
+		}
+		return
+	}
+	if cancel != nil {
+		cancel()
+	}
+}
+
 func (b *cursorACPBridge) handleInterrupt(_ context.Context, params json.RawMessage) (any, error) {
 	var p struct {
 		SessionID string `json:"session_id"`
@@ -918,19 +973,103 @@ func (b *cursorACPBridge) handleInterrupt(_ context.Context, params json.RawMess
 	if err != nil {
 		return nil, err
 	}
-	s.mu.Lock()
-	proc := s.proc
-	uuid := s.uuid
-	cancel := s.turnCancel
-	s.queued = nil
-	s.mu.Unlock()
-	if proc != nil && proc.Alive() {
-		_ = proc.Notify("session/cancel", map[string]any{"sessionId": uuid})
-	}
-	if cancel != nil {
-		cancel()
-	}
+	// Interrupt cancels only the active turn and preserves s.queued so queued
+	// follow-ups continue in order once the cancelled turn finishes. Clearing
+	// the queue is an explicit session.queue.edit(keep=[]) action.
+	b.cancelActiveTurn(s)
 	return map[string]any{"ok": true}, nil
+}
+
+func (b *cursorACPBridge) handleQueueEdit(_ context.Context, params json.RawMessage) (any, error) {
+	var p struct {
+		SessionID string `json:"session_id"`
+		Keep      []int  `json:"keep"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, &rpc.Error{Code: "invalid_params", Message: err.Error()}
+	}
+	s, err := b.getOrDiscoverSession(p.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	if len(s.queued) == 0 {
+		s.mu.Unlock()
+		return nil, &rpc.Error{Code: "nothing_queued", Message: "nothing is queued for the conversation any more"}
+	}
+	answer := proto.QueueEdit{
+		Queue:  s.queuedTextsLocked(),
+		Images: make([][]proto.Image, len(s.queued)),
+	}
+	hasImages := false
+	for i, q := range s.queued {
+		if len(q.images) > 0 {
+			answer.Images[i] = slices.Clone(q.images)
+			hasImages = true
+		}
+	}
+	if !hasImages {
+		answer.Images = nil
+	}
+	seen := make(map[int]bool, len(p.Keep))
+	next := make([]cursorACPQueuedPrompt, 0, len(p.Keep))
+	for _, k := range p.Keep {
+		if k < 0 || k >= len(s.queued) || seen[k] {
+			s.mu.Unlock()
+			return nil, &rpc.Error{Code: "queue_changed", Message: "the queue changed meanwhile: look again"}
+		}
+		seen[k] = true
+		next = append(next, s.queued[k])
+	}
+	s.queued = next
+	s.rev++
+	s.updatedAt = time.Now().UTC()
+	s.mu.Unlock()
+	b.refresh(true)
+	return answer, nil
+}
+
+func (b *cursorACPBridge) handleQueueSendNow(_ context.Context, params json.RawMessage) (any, error) {
+	var p struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, &rpc.Error{Code: "invalid_params", Message: err.Error()}
+	}
+	s, err := b.getOrDiscoverSession(p.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	if len(s.queued) == 0 {
+		s.mu.Unlock()
+		return nil, &rpc.Error{Code: "nothing_queued", Message: "nothing is queued for the conversation any more"}
+	}
+	busy := s.busy
+	var startFirst cursorACPQueuedPrompt
+	if !busy {
+		startFirst = s.queued[0]
+		s.queued = s.queued[1:]
+		s.cancelIdleTimerLocked()
+		s.busy = true
+		s.status = proto.StatusWorking
+		s.rev++
+		s.updatedAt = time.Now().UTC()
+	}
+	s.mu.Unlock()
+	if busy {
+		b.cancelActiveTurn(s)
+		return map[string]any{"sent": true}, nil
+	}
+	b.mu.Lock()
+	baseCtx := b.ctx
+	b.mu.Unlock()
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	b.refresh(true)
+	go b.runTurnLoop(baseCtx, s, startFirst)
+	return map[string]any{"sent": true}, nil
 }
 
 func (b *cursorACPBridge) handleClose(_ context.Context, params json.RawMessage) (any, error) {
@@ -1916,7 +2055,10 @@ func (b *cursorACPBridge) enqueuePrompt(s *cursorACPSession, text string, images
 	s.mu.Lock()
 	if s.busy {
 		s.queued = append(s.queued, cursorACPQueuedPrompt{text: text, images: slices.Clone(images)})
+		s.rev++
+		s.updatedAt = time.Now().UTC()
 		s.mu.Unlock()
+		b.refresh(true)
 		return true, nil
 	}
 	s.cancelIdleTimerLocked()
@@ -1956,7 +2098,10 @@ func (b *cursorACPBridge) runTurnLoop(baseCtx context.Context, s *cursorACPSessi
 		if len(s.queued) > 0 {
 			cur = s.queued[0]
 			s.queued = s.queued[1:]
+			s.rev++
+			s.updatedAt = time.Now().UTC()
 			s.mu.Unlock()
+			b.refresh(true)
 			continue
 		}
 		s.busy = false
@@ -2013,11 +2158,13 @@ func (b *cursorACPBridge) runOnePrompt(baseCtx context.Context, s *cursorACPSess
 	}
 
 	turnCtx, cancel := context.WithCancel(baseCtx)
+	turnDone := make(chan struct{})
 	s.mu.Lock()
 	proc := s.proc
 	uuid := s.uuid
 	s.turnCtx = turnCtx
 	s.turnCancel = cancel
+	s.turnDone = turnDone
 	s.status = proto.StatusWorking
 	s.mu.Unlock()
 	b.refresh(false)
@@ -2027,11 +2174,13 @@ func (b *cursorACPBridge) runOnePrompt(baseCtx context.Context, s *cursorACPSess
 		"sessionId": uuid,
 		"prompt":    blocks,
 	}, &res)
+	close(turnDone)
 	cancel()
 
 	s.mu.Lock()
 	s.turnCtx = nil
 	s.turnCancel = nil
+	s.turnDone = nil
 	flushed := s.flushAllLocked(false)
 	history := s.historyTokenLocked()
 	if err != nil {
