@@ -7,6 +7,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func readCursorACPStateFile(t *testing.T, cursorHome, uuid string) cursorACPState {
@@ -372,6 +374,31 @@ func TestCursorACPResumeReloadAndLegacyRecovery(t *testing.T) {
 	}
 	time.Sleep(80 * time.Millisecond)
 
+	// Seed the cursor model catalog cache so this offline fake-ACP test never depends on a live `cursor-agent models` call.
+	cacheKey := n.home + "\x00" + cursorAgent + "\x00" + cursorAgent + "\x00" + n.catalogFingerprint(cursorAgent)
+	launcherModelsCache.Lock()
+	launcherModelsCache.got[cacheKey] = proto.LauncherModels{
+		Agent:      cursorAgent,
+		EffortRule: proto.EffortRuleListed,
+		Models: []proto.AgentModel{
+			{
+				ID: "gemini-4-neon",
+				EffortModels: map[string]string{
+					"low":    "gemini-4-neon-low",
+					"medium": "gemini-4-neon-medium",
+					"high":   "gemini-4-neon-high",
+					"xhigh":  "gemini-4-neon-xhigh",
+				},
+				DefaultEffort: "high",
+			},
+		},
+	}
+	launcherModelsCache.Unlock()
+	t.Cleanup(func() {
+		launcherModelsCache.Lock()
+		delete(launcherModelsCache.got, cacheKey)
+		launcherModelsCache.Unlock()
+	})
 	if _, err := nodeCall(t, n, "session.start", map[string]any{
 		"cwd":      workDir,
 		"launcher": "cursor",

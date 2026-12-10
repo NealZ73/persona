@@ -153,6 +153,9 @@ func TestCursorACPImageOnlyAndTextImagePersistenceAndReplay(t *testing.T) {
 		t.Fatalf("session.close on n1 failed: %v", err)
 	}
 	n2, _, _, _ := setupCursorACPTestNode(t, home, nil)
+	waitCursorACPCondition(t, 5*time.Second, func() bool {
+		return findCursorACPSessionRow(t, n2, sid) != nil
+	})
 	var replayedImg proto.Item
 	waitCursorACPCondition(t, 5*time.Second, func() bool {
 		for _, it := range fetchCursorACPSessionItems(t, n2, sid) {

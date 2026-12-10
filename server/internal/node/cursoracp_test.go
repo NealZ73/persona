@@ -800,7 +800,7 @@ func setupCursorACPTestNodeWithEvents(t *testing.T, home string, onAsk func(prot
 	n, _ := testNode(t)
 	n.home = home
 	n.logger = log.New(io.Discard, "", 0)
-	n.runtimeSock = filepath.Join(t.TempDir(), "runtime.sock")
+	runtimeSock := filepath.Join(t.TempDir(), "runtime.sock")
 	n.setCursorHistory(false)
 
 	var askedMu sync.Mutex
@@ -844,14 +844,13 @@ func setupCursorACPTestNodeWithEvents(t *testing.T, home string, onAsk func(prot
 	go func() { _ = nodePeer.Serve(ctx, nodeEnd) }()
 	n.peer = nodePeer
 
-	rh := n.newRuntimeHost()
+	rh, err := listenNodeTestRuntime(ctx, n, runtimeSock)
+	if err != nil {
+		cancel()
+		t.Fatalf("listenNodeTestRuntime: %v", err)
+	}
 	n.runtimes = rh.reg
 	n.runtimeHost = rh
-	if err := rh.Listen(ctx); err != nil {
-		cancel()
-		t.Fatalf("RuntimeHost.Listen: %v", err)
-	}
-	rh.attach(n)
 	rh.setCursorACPBridge(true)
 
 	// Wait for cursor-acp bridge to complete runtime.hello.

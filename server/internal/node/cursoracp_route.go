@@ -55,8 +55,8 @@ func (n *Node) cursorACPEnabled() bool {
 	case "0", "false", "no", "off":
 		return false
 	}
-	if dir := filepath.Dir(n.runtimePath()); dir != "" && dir != "." {
-		if _, err := os.Stat(filepath.Join(dir, "cursor-acp.off")); err == nil {
+	if n.dir != "" {
+		if _, err := os.Stat(filepath.Join(n.dir, "cursor-acp.off")); err == nil {
 			return false
 		}
 	}

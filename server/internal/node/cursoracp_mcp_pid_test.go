@@ -292,7 +292,7 @@ func TestCursorACPRealLiveMCPAndToolAttribution(t *testing.T) {
 	n.home = t.TempDir()
 	n.bin = personadBin
 	sockPath := filepath.Join(n.dir, "node.sock")
-	n.runtimeSock = filepath.Join(n.dir, "runtime.sock")
+	runtimeSock := filepath.Join(n.dir, "runtime.sock")
 	n.logger = log.New(io.Discard, "", 0)
 	n.setCursorHistory(false)
 	n.setCursorACP(true)
@@ -379,15 +379,14 @@ func TestCursorACPRealLiveMCPAndToolAttribution(t *testing.T) {
 		}
 	}()
 
-	rh := n.newRuntimeHost()
-	n.runtimes = rh.reg
-	n.runtimeHost = rh
-	if err := rh.Listen(ctx); err != nil {
+	rh, err := listenNodeTestRuntime(ctx, n, runtimeSock)
+	if err != nil {
 		cancel()
 		_ = ln.Close()
-		t.Fatalf("RuntimeHost.Listen: %v", err)
+		t.Fatalf("listenNodeTestRuntime: %v", err)
 	}
-	rh.attach(n)
+	n.runtimes = rh.reg
+	n.runtimeHost = rh
 	rh.setCursorACPBridge(true)
 
 	t.Cleanup(func() {

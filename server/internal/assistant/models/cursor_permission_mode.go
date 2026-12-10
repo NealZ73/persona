@@ -103,7 +103,7 @@ func (c *Component) pushCursorDefaultPermissionMode(ctx context.Context) {
 	if layer == nil {
 		return
 	}
-	for _, d := range c.host.Devices(ctx) {
+	for _, d := range c.host.DeviceList(ctx) {
 		if !d.Online || c.host.MachinePending(ctx, d.ID) {
 			continue
 		}

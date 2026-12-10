@@ -292,7 +292,7 @@ func TestCursorHooksNotInstalledOnServeWhenDisabled(t *testing.T) {
 	hub := rpc.New("h", h2nW)
 	hub.OnRequest = func(context.Context, string, json.RawMessage) (any, error) { return map[string]any{}, nil }
 	serveDone := make(chan error, 1)
-	go func() { serveDone <- n.Serve(ctx, h2nR, n2hW) }()
+	go func() { serveDone <- n.Serve(ctx, h2nR, n2hW, nil) }()
 	go func() { _ = hub.Serve(ctx, n2hR) }()
 
 	cctx, ccancel := context.WithTimeout(ctx, 2*time.Second)

@@ -53,7 +53,7 @@ func (c *Component) pushCursorHistory(ctx context.Context, machine string) {
 	if layer == nil {
 		return
 	}
-	for _, d := range c.host.Devices(ctx) {
+	for _, d := range c.host.DeviceList(ctx) {
 		if !d.Online || (machine != "" && d.ID != machine && !c.host.SameMachine(d.ID, machine)) || c.host.MachinePending(ctx, d.ID) {
 			continue
 		}
