@@ -226,7 +226,7 @@ class ChatQueueStripTest {
             agent = "cursor",
             paneId = null,
             sourceKind = "runtime",
-            capabilities = persona.core.contracts.SessionCapabilities(read = true, send = true, queueEdit = true, queueSendNow = true),
+            capabilities = SessionCapabilities(read = true, send = true, queueEdit = true, queueSendNow = true),
         )
         assertTrue(cursorAcp.reordersQueue)
         assertTrue(cursorAcp.sendsQueueNow)
