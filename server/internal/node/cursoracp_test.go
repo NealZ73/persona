@@ -655,6 +655,21 @@ func runFakeCursorACPServer() {
 				replyOK(map[string]any{"stopReason": "cancelled"})
 				return
 
+			case strings.Contains(text, "FAIL_USAGE_LIMIT"):
+				saveSession(st)
+				replyErr(-32000, "429 Too Many Requests: You've hit your usage limit.")
+				return
+
+			case strings.Contains(text, "FAIL_TRANSIENT"):
+				saveSession(st)
+				replyErr(-32000, "upstream 503 Service Unavailable")
+				return
+
+			case strings.Contains(text, "FAIL_AUTH"):
+				saveSession(st)
+				replyErr(-32000, "Authentication required. Please run 'cursor-agent login' first.")
+				return
+
 			default:
 				replyText := "echo:" + text
 				chunk := map[string]any{

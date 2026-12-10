@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -272,6 +273,12 @@ type cursorACPSession struct {
 	toolCalls   map[string]*cursorACPToolCall
 	refusals    []string
 	queued      []cursorACPQueuedPrompt
+
+	turnError          string
+	turnErrorKind      string
+	turnErrorCode      string
+	turnErrorAfterWork bool
+	stopCause          proto.StopCause
 }
 
 func newCursorACPBridge(home string, conn io.ReadWriteCloser, logf func(string, ...any)) *cursorACPBridge {
@@ -618,6 +625,18 @@ func (s *cursorACPSession) rowMap() map[string]any {
 	if s.plan != nil {
 		row["plan"] = s.plan
 	}
+	if s.turnError != "" {
+		row["turn_error"] = s.turnError
+	}
+	if s.turnErrorKind != "" {
+		row["turn_error_kind"] = s.turnErrorKind
+	}
+	if s.turnErrorCode != "" {
+		row["turn_error_code"] = s.turnErrorCode
+	}
+	if s.turnErrorAfterWork {
+		row["turn_error_after_work"] = true
+	}
 	if queued := s.queuedTextsLocked(); len(queued) > 0 {
 		row["queued"] = queued
 	}
@@ -635,9 +654,13 @@ func (s *cursorACPSession) rowMap() map[string]any {
 		}
 		row["read_only_reason"] = fmt.Sprintf("Open in another process (pid %d)", s.externalOpenPID)
 	} else {
-		row["capabilities"] = map[string]any{
+		caps := map[string]any{
 			"permission_modes": cursorACPPermissionModes,
 		}
+		if s.stopCause != "" {
+			caps["stop_cause"] = s.stopCause
+		}
+		row["capabilities"] = caps
 	}
 	return row
 }
@@ -2257,9 +2280,67 @@ func (b *cursorACPBridge) runTurnLoop(baseCtx context.Context, s *cursorACPSessi
 	}
 }
 
+func classifyCursorACPTurnError(err error) (text, kind, code string, cause proto.StopCause) {
+	text = strings.TrimSpace(err.Error())
+	if text == "" {
+		text = "Cursor ACP prompt failed"
+	}
+	lower := strings.ToLower(text)
+	if errors.Is(err, errCursorACPAuthRequired) ||
+		strings.Contains(lower, "authentication required") ||
+		strings.Contains(lower, "cursor-agent login") ||
+		strings.Contains(lower, "not authenticated") {
+		return "Cursor CLI is not signed in. Run `cursor-agent login` on this machine and try again.", proto.TurnErrorUser, proto.TurnErrorNotLoggedIn, proto.StopUnknown
+	}
+	if assistantwire.UsageLimitText(text) ||
+		strings.Contains(lower, "usage limit") || strings.Contains(lower, "usage_limit") ||
+		strings.Contains(lower, "rate limit") || strings.Contains(lower, "rate_limit") ||
+		strings.Contains(lower, "too many requests") || strings.Contains(lower, "429") ||
+		strings.Contains(lower, "quota_exhausted") || strings.Contains(lower, "insufficient_quota") {
+		return text, proto.TurnErrorUsageLimit, proto.TurnErrorRateLimited, proto.StopUsageLimit
+	}
+	switch cliKind, _ := proto.CLIErrorKind(text); cliKind {
+	case proto.CLIErrorQuota:
+		return text, proto.TurnErrorUsageLimit, proto.TurnErrorRateLimited, proto.StopUsageLimit
+	case proto.CLIErrorSignedOut:
+		return text, proto.TurnErrorUser, proto.TurnErrorNotLoggedIn, proto.StopUnknown
+	}
+	switch {
+	case assistantwire.AuthErrorText(text):
+		return text, proto.TurnErrorUser, proto.TurnErrorAuthFailed, proto.StopUnknown
+	case assistantwire.ContextTooLongErrorText(text):
+		return text, proto.TurnErrorUser, proto.TurnErrorContextTooLong, proto.StopUnknown
+	case assistantwire.ImageLimitErrorText(text):
+		return text, proto.TurnErrorUser, proto.TurnErrorImagesTooLarge, proto.StopUnknown
+	default:
+		return text, proto.TurnErrorTransient, "", proto.StopTransientError
+	}
+}
+
 func (b *cursorACPBridge) runOnePrompt(baseCtx context.Context, s *cursorACPSession, msg cursorACPQueuedPrompt, appendUserItem bool) {
 	if err := b.ensureLoaded(baseCtx, s); err != nil {
 		b.logf("cursor-acp %s: ensureLoaded failed: %v", s.id, err)
+		errText, errKind, errCode, cause := classifyCursorACPTurnError(err)
+		s.mu.Lock()
+		it := s.appendItemLocked(proto.Item{
+			Role:    "assistant",
+			Kind:    "text",
+			Text:    errText,
+			IsError: true,
+		})
+		s.lastText = errText
+		s.turnError = errText
+		s.turnErrorKind = errKind
+		s.turnErrorCode = errCode
+		s.turnErrorAfterWork = false
+		s.stopCause = cause
+		s.status = proto.StatusIdle
+		s.rev++
+		s.updatedAt = time.Now().UTC()
+		history := s.historyTokenLocked()
+		s.mu.Unlock()
+		b.pushItems(s.id, []proto.Item{it}, history)
+		b.refresh(true)
 		return
 	}
 
@@ -2333,6 +2414,12 @@ func (b *cursorACPBridge) runOnePrompt(baseCtx context.Context, s *cursorACPSess
 	s.turnCtx = turnCtx
 	s.turnCancel = cancel
 	s.turnDone = turnDone
+	s.turnError = ""
+	s.turnErrorKind = ""
+	s.turnErrorCode = ""
+	s.turnErrorAfterWork = false
+	s.stopCause = proto.StopUnknown
+	startItemsLen := len(s.items)
 	s.status = proto.StatusWorking
 	s.mu.Unlock()
 	b.refresh(false)
@@ -2350,17 +2437,44 @@ func (b *cursorACPBridge) runOnePrompt(baseCtx context.Context, s *cursorACPSess
 	s.turnCancel = nil
 	s.turnDone = nil
 	flushed := s.flushAllLocked(false)
-	history := s.historyTokenLocked()
+	didWork := len(s.items) > startItemsLen
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			s.status = proto.StatusIdle
+			s.stopCause = proto.StopUser
+			s.turnErrorKind = proto.TurnErrorStopped
 		} else {
 			b.logf("cursor-acp %s: session/prompt: %v", s.id, err)
+			errText, errKind, errCode, cause := classifyCursorACPTurnError(err)
+			errItem := s.appendItemLocked(proto.Item{
+				Role:    "assistant",
+				Kind:    "text",
+				Text:    errText,
+				IsError: true,
+			})
+			flushed = append(flushed, errItem)
+			s.lastText = errText
+			s.turnError = errText
+			s.turnErrorKind = errKind
+			s.turnErrorCode = errCode
+			s.turnErrorAfterWork = didWork
+			s.stopCause = cause
 			s.status = proto.StatusIdle
 		}
+		s.rev++
 	} else if res.StopReason == "cancelled" {
 		s.status = proto.StatusIdle
+		s.stopCause = proto.StopUser
+		s.turnErrorKind = proto.TurnErrorStopped
+		s.rev++
+	} else {
+		s.turnError = ""
+		s.turnErrorKind = ""
+		s.turnErrorCode = ""
+		s.turnErrorAfterWork = false
+		s.stopCause = proto.StopUnknown
 	}
+	history := s.historyTokenLocked()
 	s.updatedAt = time.Now().UTC()
 	s.mu.Unlock()
 

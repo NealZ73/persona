@@ -322,7 +322,13 @@ func normalizeRuntimeRowsWithForkDenied(h *runtimeConn, list []proto.Session, pr
 			Rewind: capBool(rewind), RewindCode: capBool(rewindCode), EditInPlace: rewind, Fork: caps.Fork && !sub && forkTarget(s) && !forkDenied[s.SessionID],
 			QueueEdit: capBool(caps.QueueEdit && !sub), QueueSendNow: capBool(caps.QueueSendNow && !sub),
 			Model:           capBool(caps.Modes && caps.Model && keeps(own.Model) && !strings.Contains(s.SessionID, subagentSep)),
-			PermissionModes: permissionModes}
+			PermissionModes: permissionModes,
+			StopCause:       own.StopCause}
+		if own.StopCause != "" {
+			h.setStopCause(s.SessionID, own.StopCause)
+		} else if s.Status == proto.StatusWorking {
+			h.clearStopCause(s.SessionID)
+		}
 		if s.Capabilities = capsByValue[rowCaps]; s.Capabilities == nil {
 			s.Capabilities = new(proto.SessionCapabilities)
 			*s.Capabilities = rowCaps
