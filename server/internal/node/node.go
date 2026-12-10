@@ -2452,12 +2452,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if p.ResumeSessionID == "" {
 			p.TaskInstructions = n.agentStartRules(p.TaskInstructions)
 		}
-		speed, err := n.prepareSessionStartSpeed(ctx, p.Speed, p.Launcher, p.Host, p.ResumeSessionID)
+		speed, err := n.prepareSessionStartSpeed(ctx, p.Speed, p.Launcher, p.AgentType, p.Host, p.ResumeSessionID)
 		if err != nil {
 			return nil, err
 		}
 		p.Speed = speed
-		if err := n.checkStartServiceTier(withStartHost(ctx, p.Host), p.ServiceTier, p.Speed, p.Launcher, p.ResumeSessionID); err != nil {
+		if err := n.checkStartServiceTier(withStartHost(ctx, p.Host), p.ServiceTier, p.Speed, p.Launcher, p.AgentType, p.ResumeSessionID); err != nil {
 			return nil, err
 		}
 		rawPrompt := p.Prompt
