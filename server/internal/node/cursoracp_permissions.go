@@ -76,11 +76,13 @@ func cursorACPAutoApprove(mode, toolName string, toolInput json.RawMessage, cwd,
 		// Explicit deny rules always win over allow rules and built-in read-only defaults.
 		return false
 	}
-	if cursorCLIRulesMatch(cfg.Allow, toolName, toolInput, cwd, home, true) {
-		return true
-	}
-	if cfg.AutoAcceptWebSearch && strings.EqualFold(toolName, "WebSearch") {
-		return true
+	if mode != proto.ModePlan {
+		if cursorCLIRulesMatch(cfg.Allow, toolName, toolInput, cwd, home, true) {
+			return true
+		}
+		if cfg.AutoAcceptWebSearch && strings.EqualFold(toolName, "WebSearch") {
+			return true
+		}
 	}
 
 	// 3. acceptEdits mode auto-approves file edits/writes (never Delete).

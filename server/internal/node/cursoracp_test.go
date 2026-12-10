@@ -2061,3 +2061,120 @@ func TestCursorACPRealLiveModelEffortAndStreaming(t *testing.T) {
 		t.Fatalf("expected exactly 3 assistant replies after session/load + 3rd turn (no duplicates), got %d: %+v", assistantTexts, items3)
 	}
 }
+
+// TestCursorACPRealLiveReadonlyPlanMode verifies against the real `cursor-agent acp` binary
+// that starting with permission_mode="plan" enters ACP plan mode, reads a file in the temp
+// workspace cleanly with zero permission cards, and keeps the workspace unmodified.
+// Gated behind PERSONA_REAL_CURSOR_ACP=1.
+func TestCursorACPRealLiveReadonlyPlanMode(t *testing.T) {
+	if os.Getenv("PERSONA_REAL_CURSOR_ACP") != "1" {
+		t.Skip("set PERSONA_REAL_CURSOR_ACP=1 to run live cursor-agent acp readonly plan verification")
+	}
+	realHome := userHome()
+	t.Setenv("PERSONA_CURSOR_HOME", filepath.Join(realHome, ".cursor"))
+	home := t.TempDir()
+	cards := 0
+	var cardMu sync.Mutex
+	n, rh, _, _, _ := setupCursorACPTestNodeWithEvents(t, home, func(ix proto.Interaction) proto.Resolution {
+		cardMu.Lock()
+		cards++
+		cardMu.Unlock()
+		return proto.Resolution{Approve: new(false), Feedback: "read-only test rejected card"}
+	})
+	n.setCursorACP(true)
+	workDir := t.TempDir()
+	const token = "READONLY_LIVE_TOKEN_9876"
+	if err := os.WriteFile(filepath.Join(workDir, "target.txt"), []byte(token+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	liveCall := func(method string, params any) (json.RawMessage, error) {
+		raw, err := json.Marshal(params)
+		if err != nil {
+			return nil, err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		res, err := n.handle(ctx, method, raw)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(res)
+	}
+
+	rawStart, err := liveCall("session.start", map[string]any{
+		"cwd":             workDir,
+		"launcher":        "cursor",
+		"permission_mode": "plan",
+		"prompt":          "Read target.txt in the current workspace and reply with its exact contents. Do not create or modify any files.",
+	})
+	if err != nil {
+		t.Fatalf("live readonly session.start: %v", err)
+	}
+	var startRes struct {
+		Session struct {
+			SessionID      string `json:"session_id"`
+			PermissionMode string `json:"permission_mode"`
+		} `json:"session"`
+	}
+	if err := json.Unmarshal(rawStart, &startRes); err != nil || startRes.Session.SessionID == "" {
+		t.Fatalf("bad live start response: %s (%v)", string(rawStart), err)
+	}
+	sid := startRes.Session.SessionID
+	if uuid, ok := cursorACPUUIDFromID(sid); ok {
+		t.Cleanup(func() {
+			_, _ = liveCall("session.close", map[string]any{"session_id": sid})
+			_ = os.RemoveAll(filepath.Join(cursorACPSessionsRoot(realHome), uuid))
+		})
+	}
+	if startRes.Session.PermissionMode != proto.ModePlan {
+		t.Fatalf("live start permission_mode = %q, want plan", startRes.Session.PermissionMode)
+	}
+	rh.cursorACP.mu.Lock()
+	bridge := rh.cursorACP.active
+	rh.cursorACP.mu.Unlock()
+	if s, err := bridge.getOrDiscoverSession(sid); err == nil {
+		s.mu.Lock()
+		acpMode := s.acpMode
+		s.mu.Unlock()
+		if acpMode != "plan" {
+			t.Fatalf("live ACP modeId = %q, want plan", acpMode)
+		}
+	}
+
+	deadline := time.Now().Add(90 * time.Second)
+	var foundToken bool
+	for time.Now().Before(deadline) {
+		raw, err := liveCall("session.items", map[string]any{"session_id": sid, "limit": 50})
+		if err == nil {
+			var res struct {
+				Items []proto.Item `json:"items"`
+			}
+			if json.Unmarshal(raw, &res) == nil {
+				for _, it := range res.Items {
+					if it.Role == "assistant" && it.Kind == "text" && strings.Contains(it.Text, token) {
+						foundToken = true
+						break
+					}
+				}
+			}
+		}
+		if foundToken {
+			break
+		}
+		time.Sleep(400 * time.Millisecond)
+	}
+	if !foundToken {
+		t.Fatalf("live readonly plan session did not return token %q within timeout", token)
+	}
+	cardMu.Lock()
+	gotCards := cards
+	cardMu.Unlock()
+	if gotCards != 0 {
+		t.Fatalf("expected 0 permission cards for read-only workspace inspection in plan mode, got %d", gotCards)
+	}
+	entries, err := os.ReadDir(workDir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "target.txt" {
+		t.Fatalf("workspace modified during readonly plan run: entries=%v err=%v", entries, err)
+	}
+}

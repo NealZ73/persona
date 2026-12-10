@@ -986,6 +986,20 @@ func resolveRuntimeChannel(
 			if fbOK {
 				return fbRT, fbCH, merged.runtime.src, SourceLauncherDefault(), fbNotice, nil
 			}
+			// If the explicit runtime has a runnable channel on this machine for writable tasks
+			// but was filtered out solely because it cannot enforce read-only, report
+			// readonly_unsupported instead of the stale default channel's incompatibility error.
+			if finalCap == CapabilityReadonly() {
+				if foundRT, ok := facts.findRuntime(rtName); ok {
+					if _, _, _, runnableWritable := selectBestPair(machine, pairRequest{
+						runtime:    opt.Some(rtName),
+						model:      merged.model.val,
+						capability: CapabilityFull(),
+					}, facts); runnableWritable {
+						return RuntimeDecl{}, ChannelDecl{}, Source{}, Source{}, noNotice, readonlyLauncherFailure(machine, foundRT, facts)
+					}
+				}
+			}
 		}
 		// If only channel is explicit (runtime came from default), try another runnable runtime on that channel.
 		if !isPinnedSource(merged.runtime.src) && isExplicitSource(merged.channel.src) {

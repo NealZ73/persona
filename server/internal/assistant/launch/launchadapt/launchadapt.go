@@ -74,7 +74,7 @@ func (f *Facts) addRuntimeFor(cap proto.RuntimeCapability, snap assistantwire.La
 		fast = launch.FastSpeedUltrafast()
 	}
 	ro := launch.ReadonlyEnforced()
-	if rt.Wire() == "agy" || proto.IsWorkAgentType(rt.Wire()) {
+	if rt.Wire() == "agy" || (proto.IsWorkAgentType(rt.Wire()) && rt.Wire() != "cursor") {
 		ro = launch.ReadonlyPromptOnly()
 	}
 	effortVia := toEffortWire(cap.EffortVia)
