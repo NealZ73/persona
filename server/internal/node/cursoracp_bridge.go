@@ -248,6 +248,7 @@ type cursorACPSession struct {
 	plan             *proto.PlanInfo
 	externalOpenPID  int
 	closedExplicitly bool
+	stopping         bool
 
 	proc       *cursorACPProc
 	lock       *cursorACPSessionLock
@@ -862,6 +863,8 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 	s.lock = lock
 	s.loaded = true
 	s.historyGen = 1
+	s.closedExplicitly = false
+	s.stopping = false
 	s.applySessionMetadataLocked(newRes.Modes, newRes.Models, newRes.ConfigOptions)
 	if s.acpMode == "" {
 		s.acpMode = "agent"
@@ -1603,6 +1606,7 @@ func (b *cursorACPBridge) ensureLoaded(ctx context.Context, s *cursorACPSession)
 	s.curText.Reset()
 	s.toolCalls = make(map[string]*cursorACPToolCall)
 	s.closedExplicitly = false
+	s.stopping = false
 	s.mu.Unlock()
 	b.publishSessionPIDs()
 
@@ -2317,24 +2321,72 @@ func classifyCursorACPTurnError(err error) (text, kind, code string, cause proto
 	}
 }
 
+// recordTurnErrorLocked records a turn failure on s under s.mu, returning the
+// appended assistant error item for pushItems.
+func (s *cursorACPSession) recordTurnErrorLocked(err error, didWork bool) proto.Item {
+	errText, errKind, errCode, cause := classifyCursorACPTurnError(err)
+	errItem := s.appendItemLocked(proto.Item{
+		Role:    "assistant",
+		Kind:    "text",
+		Text:    errText,
+		IsError: true,
+	})
+	s.lastText = errText
+	s.turnError = errText
+	s.turnErrorKind = errKind
+	s.turnErrorCode = errCode
+	s.turnErrorAfterWork = didWork
+	s.stopCause = cause
+	s.status = proto.StatusIdle
+	return errItem
+}
+
+var errCursorACPProcUnavailable = errors.New("cursor ACP process unavailable before session/prompt")
+
+// settlePromptWithoutProc finishes a prompt turn when no ACP process is available
+// to issue session/prompt. Closed/canceled turns settle silently; unexpected process
+// disappearance records a visible assistant error item through the standard error path.
+func (b *cursorACPBridge) settlePromptWithoutProc(baseCtx context.Context, s *cursorACPSession) {
+	s.mu.Lock()
+	canceled := s.closedExplicitly || s.stopping || baseCtx.Err() != nil
+	var errItems []proto.Item
+	if canceled {
+		if s.status != proto.StatusOffline {
+			s.status = proto.StatusIdle
+		}
+		s.stopCause = proto.StopUser
+		s.turnErrorKind = proto.TurnErrorStopped
+	} else {
+		errItems = []proto.Item{s.recordTurnErrorLocked(errCursorACPProcUnavailable, false)}
+	}
+	s.rev++
+	s.updatedAt = time.Now().UTC()
+	history := s.historyTokenLocked()
+	s.mu.Unlock()
+
+	if canceled {
+		b.logf("cursor-acp %s: skipping session/prompt: session closed or canceled", s.id)
+		b.pushDelta(s.id, "")
+		return
+	}
+	b.logf("cursor-acp %s: session/prompt: %v", s.id, errCursorACPProcUnavailable)
+	b.pushItems(s.id, errItems, history)
+	b.pushDelta(s.id, "")
+	b.refresh(true)
+}
+
 func (b *cursorACPBridge) runOnePrompt(baseCtx context.Context, s *cursorACPSession, msg cursorACPQueuedPrompt, appendUserItem bool) {
+	s.mu.Lock()
+	alreadyClosed := s.closedExplicitly || s.stopping || baseCtx.Err() != nil
+	s.mu.Unlock()
+	if alreadyClosed {
+		b.settlePromptWithoutProc(baseCtx, s)
+		return
+	}
 	if err := b.ensureLoaded(baseCtx, s); err != nil {
 		b.logf("cursor-acp %s: ensureLoaded failed: %v", s.id, err)
-		errText, errKind, errCode, cause := classifyCursorACPTurnError(err)
 		s.mu.Lock()
-		it := s.appendItemLocked(proto.Item{
-			Role:    "assistant",
-			Kind:    "text",
-			Text:    errText,
-			IsError: true,
-		})
-		s.lastText = errText
-		s.turnError = errText
-		s.turnErrorKind = errKind
-		s.turnErrorCode = errCode
-		s.turnErrorAfterWork = false
-		s.stopCause = cause
-		s.status = proto.StatusIdle
+		it := s.recordTurnErrorLocked(err, false)
 		s.rev++
 		s.updatedAt = time.Now().UTC()
 		history := s.historyTokenLocked()
@@ -2406,11 +2458,16 @@ func (b *cursorACPBridge) runOnePrompt(baseCtx context.Context, s *cursorACPSess
 		return
 	}
 
-	turnCtx, cancel := context.WithCancel(baseCtx)
-	turnDone := make(chan struct{})
 	s.mu.Lock()
 	proc := s.proc
 	uuid := s.uuid
+	if s.closedExplicitly || s.stopping || baseCtx.Err() != nil || proc == nil {
+		s.mu.Unlock()
+		b.settlePromptWithoutProc(baseCtx, s)
+		return
+	}
+	turnCtx, cancel := context.WithCancel(baseCtx)
+	turnDone := make(chan struct{})
 	s.turnCtx = turnCtx
 	s.turnCancel = cancel
 	s.turnDone = turnDone
@@ -2439,27 +2496,15 @@ func (b *cursorACPBridge) runOnePrompt(baseCtx context.Context, s *cursorACPSess
 	flushed := s.flushAllLocked(false)
 	didWork := len(s.items) > startItemsLen
 	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			s.status = proto.StatusIdle
+		if errors.Is(err, context.Canceled) || s.closedExplicitly || s.stopping {
+			if s.status != proto.StatusOffline {
+				s.status = proto.StatusIdle
+			}
 			s.stopCause = proto.StopUser
 			s.turnErrorKind = proto.TurnErrorStopped
 		} else {
 			b.logf("cursor-acp %s: session/prompt: %v", s.id, err)
-			errText, errKind, errCode, cause := classifyCursorACPTurnError(err)
-			errItem := s.appendItemLocked(proto.Item{
-				Role:    "assistant",
-				Kind:    "text",
-				Text:    errText,
-				IsError: true,
-			})
-			flushed = append(flushed, errItem)
-			s.lastText = errText
-			s.turnError = errText
-			s.turnErrorKind = errKind
-			s.turnErrorCode = errCode
-			s.turnErrorAfterWork = didWork
-			s.stopCause = cause
-			s.status = proto.StatusIdle
+			flushed = append(flushed, s.recordTurnErrorLocked(err, didWork))
 		}
 		s.rev++
 	} else if res.StopReason == "cancelled" {
@@ -2965,6 +3010,7 @@ func (s *cursorACPSession) stopWorker() {
 	s.acpMode = ""
 	s.turnCancel = nil
 	s.busy = false
+	s.stopping = true
 	s.queued = nil
 	s.cancelIdleTimerLocked()
 	s.mu.Unlock()

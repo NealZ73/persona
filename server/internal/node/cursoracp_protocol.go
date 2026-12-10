@@ -626,6 +626,9 @@ func (p *cursorACPProc) writeMessage(v any) error {
 }
 
 func (p *cursorACPProc) Call(ctx context.Context, method string, params any, out any) error {
+	if p == nil {
+		return errors.New("acp process unavailable")
+	}
 	id := p.nextID.Add(1)
 	ch := make(chan acpRPCMessage, 1)
 	p.pendMu.Lock()
@@ -674,6 +677,9 @@ func (p *cursorACPProc) Call(ctx context.Context, method string, params any, out
 }
 
 func (p *cursorACPProc) Notify(method string, params any) error {
+	if p == nil {
+		return errors.New("acp process unavailable")
+	}
 	return p.writeMessage(map[string]any{
 		"jsonrpc": "2.0",
 		"method":  method,
@@ -682,6 +688,9 @@ func (p *cursorACPProc) Notify(method string, params any) error {
 }
 
 func (p *cursorACPProc) Alive() bool {
+	if p == nil {
+		return false
+	}
 	select {
 	case <-p.done:
 		return false
