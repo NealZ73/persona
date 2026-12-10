@@ -467,26 +467,47 @@ func runFakeCursorACPServer() {
 			var p struct {
 				SessionID string `json:"sessionId"`
 				Prompt    []struct {
-					Type string `json:"type"`
-					Text string `json:"text"`
+					Type     string `json:"type"`
+					Text     string `json:"text"`
+					Data     string `json:"data"`
+					MimeType string `json:"mimeType"`
 				} `json:"prompt"`
 			}
 			_ = json.Unmarshal(msg.Params, &p)
 			var text string
+			var imgBlocks []map[string]any
 			for _, b := range p.Prompt {
 				if b.Type == "text" {
 					text += b.Text
+				} else if b.Type == "image" && b.Data != "" {
+					mime := b.MimeType
+					if mime == "" {
+						mime = "image/png"
+					}
+					imgBlocks = append(imgBlocks, map[string]any{
+						"type":     "image",
+						"data":     b.Data,
+						"mimeType": mime,
+					})
 				}
 			}
-			appendCursorACPTrace(traceFile, map[string]any{"event": "session/prompt", "text": text})
+			appendCursorACPTrace(traceFile, map[string]any{"event": "session/prompt", "text": text, "images": len(imgBlocks)})
 			sessionMu.Lock()
 			st := curSession
 			sessionMu.Unlock()
 			if st != nil {
-				st.History = append(st.History, map[string]any{
-					"sessionUpdate": "user_message_chunk",
-					"content":       map[string]any{"type": "text", "text": text},
-				})
+				if text != "" {
+					st.History = append(st.History, map[string]any{
+						"sessionUpdate": "user_message_chunk",
+						"content":       map[string]any{"type": "text", "text": text},
+					})
+				}
+				for _, ib := range imgBlocks {
+					st.History = append(st.History, map[string]any{
+						"sessionUpdate": "user_message_chunk",
+						"content":       ib,
+					})
+				}
 			}
 
 			switch {

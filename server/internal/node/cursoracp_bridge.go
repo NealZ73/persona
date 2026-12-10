@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -262,6 +263,7 @@ type cursorACPSession struct {
 	loaded     bool
 	historyGen int
 	items      []proto.Item
+	images     map[string]*proto.Image
 	nextSeq    int
 	// Streaming accumulators flushed into items on kind switch or turn end.
 	curUser     strings.Builder
@@ -666,6 +668,8 @@ func (b *cursorACPBridge) request(ctx context.Context, method string, params jso
 		return b.handleItems(ctx, params)
 	case "session.item":
 		return b.handleItem(ctx, params)
+	case "session.image":
+		return b.handleImage(ctx, params)
 	case "session.watch":
 		return b.handleWatch(ctx, params, true)
 	case "session.unwatch":
@@ -1153,6 +1157,143 @@ func (b *cursorACPBridge) handleItem(ctx context.Context, params json.RawMessage
 		}
 	}
 	return nil, &rpc.Error{Code: codeNotFound, Message: fmt.Sprintf("item %s/%d not found", wantID, p.Seq)}
+}
+
+func (b *cursorACPBridge) sessionImagesDir(s *cursorACPSession) string {
+	s.mu.Lock()
+	dir := s.dir
+	uuid := s.uuid
+	s.mu.Unlock()
+	if dir == "" && uuid != "" {
+		dir = filepath.Join(cursorACPSessionsRoot(b.home), uuid)
+	}
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, ".persona-acp-images")
+}
+
+func (b *cursorACPBridge) saveSessionImage(s *cursorACPSession, full *proto.Image) {
+	if full == nil || full.Data == "" {
+		return
+	}
+	imgDir := b.sessionImagesDir(s)
+	if imgDir == "" {
+		return
+	}
+	ver := full.ContentVersion()
+	if ver == "" {
+		return
+	}
+	if err := os.MkdirAll(imgDir, 0o700); err != nil {
+		return
+	}
+	target := filepath.Join(imgDir, ver+".json")
+	if _, err := os.Stat(target); err == nil {
+		return
+	}
+	raw, err := json.Marshal(proto.Image{
+		Mime:    cmp.Or(strings.TrimSpace(full.Mime), "image/png"),
+		Data:    full.Data,
+		Version: ver,
+	})
+	if err != nil {
+		return
+	}
+	tmp := target + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, target)
+}
+
+func (b *cursorACPBridge) loadSessionImage(s *cursorACPSession, version string) (*proto.Image, bool) {
+	version = strings.TrimSpace(version)
+	if version == "" || strings.ContainsAny(version, `/\`) || strings.Contains(version, "..") {
+		return nil, false
+	}
+	imgDir := b.sessionImagesDir(s)
+	if imgDir == "" {
+		return nil, false
+	}
+	raw, err := os.ReadFile(filepath.Join(imgDir, version+".json"))
+	if err != nil {
+		return nil, false
+	}
+	var img proto.Image
+	if err := json.Unmarshal(raw, &img); err != nil || img.Data == "" {
+		return nil, false
+	}
+	img.Mime = cmp.Or(strings.TrimSpace(img.Mime), "image/png")
+	if img.Version == "" {
+		img.Version = img.ContentVersion()
+	}
+	return &img, true
+}
+
+func (b *cursorACPBridge) handleImage(ctx context.Context, params json.RawMessage) (any, error) {
+	var p struct {
+		SessionID string `json:"session_id"`
+		ItemID    string `json:"item_id"`
+		ID        string `json:"id"`
+		Seq       int    `json:"seq"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, &rpc.Error{Code: "invalid_params", Message: err.Error()}
+	}
+	s, err := b.getOrDiscoverSession(p.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	loaded := s.loaded
+	s.mu.Unlock()
+	if !loaded {
+		if err := b.ensureLoaded(ctx, s); err != nil {
+			return nil, mapCursorACPError(err)
+		}
+	}
+	wantID := cmp.Or(strings.TrimSpace(p.ItemID), strings.TrimSpace(p.ID))
+	s.mu.Lock()
+	var version string
+	for _, it := range s.items {
+		if (wantID != "" && it.ID == wantID) || (wantID == "" && p.Seq > 0 && it.Seq == p.Seq) {
+			if wantID == "" {
+				wantID = it.ID
+			}
+			if it.Image != nil {
+				version = it.Image.Version
+			}
+			break
+		}
+	}
+	var cached *proto.Image
+	if wantID != "" && s.images != nil {
+		cached = s.images[wantID]
+	}
+	s.mu.Unlock()
+
+	if cached != nil && cached.Data != "" {
+		return &proto.Image{
+			Mime:    cmp.Or(strings.TrimSpace(cached.Mime), "image/png"),
+			Data:    cached.Data,
+			Version: cached.ContentVersion(),
+		}, nil
+	}
+	if version != "" {
+		if img, ok := b.loadSessionImage(s, version); ok {
+			s.mu.Lock()
+			if s.images == nil {
+				s.images = make(map[string]*proto.Image)
+			}
+			if wantID != "" {
+				s.images[wantID] = img
+			}
+			s.mu.Unlock()
+			return img, nil
+		}
+	}
+	return nil, &rpc.Error{Code: codeNotFound, Message: fmt.Sprintf("image %s/%d not found", wantID, p.Seq)}
 }
 
 func (b *cursorACPBridge) handleWatch(_ context.Context, params json.RawMessage, on bool) (any, error) {
@@ -2122,17 +2263,44 @@ func (b *cursorACPBridge) runOnePrompt(baseCtx context.Context, s *cursorACPSess
 		return
 	}
 
-	if appendUserItem && strings.TrimSpace(msg.text) != "" {
+	if appendUserItem && (strings.TrimSpace(msg.text) != "" || len(msg.images) > 0) {
+		var appended []proto.Item
+		var toPersist []*proto.Image
 		s.mu.Lock()
-		it := s.appendItemLocked(proto.Item{
-			Role: "user",
-			Kind: "text",
-			Text: msg.text,
-		})
+		if strings.TrimSpace(msg.text) != "" {
+			appended = append(appended, s.appendItemLocked(proto.Item{
+				Role: "user",
+				Kind: "text",
+				Text: msg.text,
+			}))
+		}
+		for _, img := range msg.images {
+			if img.Data == "" {
+				continue
+			}
+			mime := cmp.Or(strings.TrimSpace(img.Mime), "image/png")
+			full := &proto.Image{Mime: mime, Data: img.Data}
+			it := s.appendItemLocked(proto.Item{
+				Role:  "user",
+				Kind:  proto.KindImage,
+				Image: full.Placeholder(),
+			})
+			if s.images == nil {
+				s.images = make(map[string]*proto.Image)
+			}
+			s.images[it.ID] = full
+			toPersist = append(toPersist, full)
+			appended = append(appended, it)
+		}
 		history := s.historyTokenLocked()
 		s.updatedAt = time.Now().UTC()
 		s.mu.Unlock()
-		b.pushItems(s.id, []proto.Item{it}, history)
+		for _, full := range toPersist {
+			b.saveSessionImage(s, full)
+		}
+		if len(appended) > 0 {
+			b.pushItems(s.id, appended, history)
+		}
 	}
 
 	blocks := make([]map[string]any, 0, 1+len(msg.images))
@@ -2217,6 +2385,7 @@ func (b *cursorACPBridge) handleACPNotify(s *cursorACPSession, method string, ra
 
 	var toPush []proto.Item
 	var toUpdate []proto.Item
+	var toPersist []*proto.Image
 	var deltaText string
 	var sendDelta bool
 	var clearDelta bool
@@ -2235,6 +2404,23 @@ func (b *cursorACPBridge) handleACPNotify(s *cursorACPSession, method string, ra
 				toPush = append(toPush, s.flushNonUserLocked()...)
 				s.curUser.WriteString(txt)
 			}
+			if imgs := extractACPChunkImages(u.Content); len(imgs) > 0 {
+				toPush = append(toPush, s.flushAllLocked(false)...)
+				for _, img := range imgs {
+					full := &proto.Image{Mime: cmp.Or(strings.TrimSpace(img.Mime), "image/png"), Data: img.Data}
+					it := s.appendItemLocked(proto.Item{
+						Role:  "user",
+						Kind:  proto.KindImage,
+						Image: full.Placeholder(),
+					})
+					if s.images == nil {
+						s.images = make(map[string]*proto.Image)
+					}
+					s.images[it.ID] = full
+					toPersist = append(toPersist, full)
+					toPush = append(toPush, it)
+				}
+			}
 		}
 	case "agent_thought_chunk":
 		if txt := extractACPChunkText(u.Content); txt != "" {
@@ -2250,6 +2436,23 @@ func (b *cursorACPBridge) handleACPNotify(s *cursorACPSession, method string, ra
 				// in-flight assistant message, not a single incremental chunk.
 				deltaText = s.curText.String()
 				sendDelta = true
+			}
+		}
+		if imgs := extractACPChunkImages(u.Content); len(imgs) > 0 {
+			toPush = append(toPush, s.flushAllLocked(false)...)
+			for _, img := range imgs {
+				full := &proto.Image{Mime: cmp.Or(strings.TrimSpace(img.Mime), "image/png"), Data: img.Data}
+				it := s.appendItemLocked(proto.Item{
+					Role:  "assistant",
+					Kind:  proto.KindImage,
+					Image: full.Placeholder(),
+				})
+				if s.images == nil {
+					s.images = make(map[string]*proto.Image)
+				}
+				s.images[it.ID] = full
+				toPersist = append(toPersist, full)
+				toPush = append(toPush, it)
 			}
 		}
 	case "tool_call":
@@ -2369,6 +2572,10 @@ func (b *cursorACPBridge) handleACPNotify(s *cursorACPSession, method string, ra
 	}
 	history = s.historyTokenLocked()
 	s.mu.Unlock()
+
+	for _, full := range toPersist {
+		b.saveSessionImage(s, full)
+	}
 
 	if loading {
 		return
@@ -2919,6 +3126,42 @@ func (b *cursorACPBridge) pushItemUpdate(sessionID string, item proto.Item, hist
 		"to_seq":     item.Seq,
 		"history":    history,
 	})
+}
+
+func extractACPChunkImages(raw json.RawMessage) []proto.Image {
+	if len(raw) == 0 {
+		return nil
+	}
+	var out []proto.Image
+	addBlock := func(bl acpContentBlock) {
+		if strings.EqualFold(strings.TrimSpace(bl.Type), "image") && bl.Data != "" {
+			out = append(out, proto.Image{
+				Mime: cmp.Or(strings.TrimSpace(bl.MimeType), "image/png"),
+				Data: bl.Data,
+			})
+			return
+		}
+		if bl.Content != nil && strings.EqualFold(strings.TrimSpace(bl.Content.Type), "image") && bl.Content.Data != "" {
+			out = append(out, proto.Image{
+				Mime: cmp.Or(strings.TrimSpace(bl.Content.MimeType), "image/png"),
+				Data: bl.Content.Data,
+			})
+		}
+	}
+	var block acpContentBlock
+	if json.Unmarshal(raw, &block) == nil && (block.Type != "" || block.Content != nil) {
+		addBlock(block)
+		if len(out) > 0 {
+			return out
+		}
+	}
+	var blocks []acpContentBlock
+	if json.Unmarshal(raw, &blocks) == nil {
+		for _, bl := range blocks {
+			addBlock(bl)
+		}
+	}
+	return out
 }
 
 func extractACPChunkText(raw json.RawMessage) string {

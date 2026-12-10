@@ -81,6 +81,32 @@ func (n *Node) isCursorACPSession(id string) bool {
 	return ok
 }
 
+// willRouteCursorACPStart reports whether session.start with these parameters will route to the built-in
+// cursor-acp runtime (so native image blocks are forwarded directly instead of flattened to <attached_images>).
+func (n *Node) willRouteCursorACPStart(ctx context.Context, host, inPane, resume, launcher, agentType string) bool {
+	if inPane != "" || adoptedPane(ctx) != nil {
+		return false
+	}
+	startCtx := withStartHost(ctx, host)
+	if _, engine := engineRuntimes[n.startKind(startCtx)]; engine {
+		return false
+	}
+	if n.runtimes == nil {
+		return false
+	}
+	n.runtimes.mu.Lock()
+	h := n.runtimes.byRuntime(cursorACPRuntimeID)
+	n.runtimes.mu.Unlock()
+	if h == nil {
+		return false
+	}
+	if resume != "" {
+		return n.isCursorACPSession(resume)
+	}
+	kind := n.startAgentType(launcher, agentType)
+	return workAgentKind(launcher, kind) == cursorAgent && n.cursorACPEnabled()
+}
+
 // tryStartCursorACP attempts to route a Cursor `session.start` call to the built-in
 // `cursor-acp` runtime bridge. handled == false means the caller should proceed with
 // the normal terminal start path.

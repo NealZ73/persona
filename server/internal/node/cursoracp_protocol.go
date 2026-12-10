@@ -272,12 +272,14 @@ type acpSessionUpdate struct {
 }
 
 type acpContentBlock struct {
-	Type    string           `json:"type"`
-	Text    string           `json:"text,omitempty"`
-	Path    string           `json:"path,omitempty"`
-	OldText *string          `json:"oldText,omitempty"`
-	NewText string           `json:"newText,omitempty"`
-	Content *acpContentBlock `json:"content,omitempty"`
+	Type     string           `json:"type"`
+	Text     string           `json:"text,omitempty"`
+	Data     string           `json:"data,omitempty"`
+	MimeType string           `json:"mimeType,omitempty"`
+	Path     string           `json:"path,omitempty"`
+	OldText  *string          `json:"oldText,omitempty"`
+	NewText  string           `json:"newText,omitempty"`
+	Content  *acpContentBlock `json:"content,omitempty"`
 }
 
 type acpLocation struct {
