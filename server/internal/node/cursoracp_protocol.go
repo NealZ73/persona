@@ -197,16 +197,16 @@ type acpAgentInfo struct {
 }
 
 type acpSessionNewResult struct {
-	SessionID     string             `json:"sessionId"`
-	Modes         *acpModesState     `json:"modes,omitempty"`
-	Models        *acpModelsState    `json:"models,omitempty"`
-	ConfigOptions []acpConfigOption  `json:"configOptions,omitempty"`
+	SessionID     string            `json:"sessionId"`
+	Modes         *acpModesState    `json:"modes,omitempty"`
+	Models        *acpModelsState   `json:"models,omitempty"`
+	ConfigOptions []acpConfigOption `json:"configOptions,omitempty"`
 }
 
 type acpSessionLoadResult struct {
-	Modes         *acpModesState     `json:"modes,omitempty"`
-	Models        *acpModelsState    `json:"models,omitempty"`
-	ConfigOptions []acpConfigOption  `json:"configOptions,omitempty"`
+	Modes         *acpModesState    `json:"modes,omitempty"`
+	Models        *acpModelsState   `json:"models,omitempty"`
+	ConfigOptions []acpConfigOption `json:"configOptions,omitempty"`
 }
 
 type acpModesState struct {
@@ -252,20 +252,20 @@ type acpPromptResult struct {
 // ACP session/update payload shapes.
 
 type acpSessionUpdateParams struct {
-	SessionID string          `json:"sessionId"`
+	SessionID string           `json:"sessionId"`
 	Update    acpSessionUpdate `json:"update"`
 }
 
 type acpSessionUpdate struct {
-	SessionUpdate string          `json:"sessionUpdate"`
-	Content       json.RawMessage `json:"content,omitempty"`
-	ToolCallID    string          `json:"toolCallId,omitempty"`
-	Title         string          `json:"title,omitempty"`
-	Kind          string          `json:"kind,omitempty"`
-	Status        string          `json:"status,omitempty"`
-	RawInput      json.RawMessage `json:"rawInput,omitempty"`
-	RawOutput     json.RawMessage `json:"rawOutput,omitempty"`
-	Locations     []acpLocation   `json:"locations,omitempty"`
+	SessionUpdate string            `json:"sessionUpdate"`
+	Content       json.RawMessage   `json:"content,omitempty"`
+	ToolCallID    string            `json:"toolCallId,omitempty"`
+	Title         string            `json:"title,omitempty"`
+	Kind          string            `json:"kind,omitempty"`
+	Status        string            `json:"status,omitempty"`
+	RawInput      json.RawMessage   `json:"rawInput,omitempty"`
+	RawOutput     json.RawMessage   `json:"rawOutput,omitempty"`
+	Locations     []acpLocation     `json:"locations,omitempty"`
 	Entries       []acpPlanEntry    `json:"entries,omitempty"`
 	CurrentModeID string            `json:"currentModeId,omitempty"`
 	ConfigOptions []acpConfigOption `json:"configOptions,omitempty"`
@@ -296,9 +296,9 @@ type acpPlanEntry struct {
 // ACP server -> client request payloads.
 
 type acpRequestPermissionParams struct {
-	SessionID string                  `json:"sessionId"`
-	ToolCall  acpPermissionToolCall   `json:"toolCall"`
-	Options   []acpPermissionOption   `json:"options"`
+	SessionID string                `json:"sessionId"`
+	ToolCall  acpPermissionToolCall `json:"toolCall"`
+	Options   []acpPermissionOption `json:"options"`
 }
 
 type acpPermissionToolCall struct {
@@ -336,13 +336,13 @@ type acpAskQuestionOption struct {
 }
 
 type acpCreatePlanParams struct {
-	ToolCallID string          `json:"toolCallId"`
-	Name       string          `json:"name"`
-	Overview   string          `json:"overview"`
-	Plan       string          `json:"plan"`
-	Todos      []acpPlanTodo   `json:"todos,omitempty"`
-	IsProject  bool            `json:"isProject,omitempty"`
-	Phases     []acpPlanPhase  `json:"phases,omitempty"`
+	ToolCallID string         `json:"toolCallId"`
+	Name       string         `json:"name"`
+	Overview   string         `json:"overview"`
+	Plan       string         `json:"plan"`
+	Todos      []acpPlanTodo  `json:"todos,omitempty"`
+	IsProject  bool           `json:"isProject,omitempty"`
+	Phases     []acpPlanPhase `json:"phases,omitempty"`
 }
 
 type acpPlanTodo struct {
@@ -366,9 +366,9 @@ type cursorACPProc struct {
 	writeMu sync.Mutex
 	nextID  atomic.Int64
 
-	pendMu  sync.Mutex
-	pending map[int64]chan acpRPCMessage
-	closed  bool
+	pendMu   sync.Mutex
+	pending  map[int64]chan acpRPCMessage
+	closed   bool
 	closeErr error
 
 	stderrMu   sync.Mutex
@@ -430,12 +430,12 @@ func startCursorACPProc(
 	}
 
 	p := &cursorACPProc{
-		cmd:       cmd,
-		cancel:    cancel,
-		stdin:     stdin,
-		pid:       cmd.Process.Pid,
-		pending:   make(map[int64]chan acpRPCMessage),
-		onNotify:  onNotify,
+		cmd:        cmd,
+		cancel:     cancel,
+		stdin:      stdin,
+		pid:        cmd.Process.Pid,
+		pending:    make(map[int64]chan acpRPCMessage),
+		onNotify:   onNotify,
 		onRequest:  onRequest,
 		onExit:     onExit,
 		stderrDone: make(chan struct{}),

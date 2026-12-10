@@ -34,14 +34,14 @@ func TestCursorACPHelperProcess(t *testing.T) {
 }
 
 type fakeACPState struct {
-	UUID     string                   `json:"uuid"`
-	Cwd      string                   `json:"cwd"`
-	Model    string                   `json:"model"`
-	Mode     string                   `json:"mode"`
-	Effort   string                   `json:"effort"`
-	Context  string                   `json:"context"`
-	History  []map[string]any         `json:"history"`
-	Events   []map[string]any         `json:"events"`
+	UUID    string           `json:"uuid"`
+	Cwd     string           `json:"cwd"`
+	Model   string           `json:"model"`
+	Mode    string           `json:"mode"`
+	Effort  string           `json:"effort"`
+	Context string           `json:"context"`
+	History []map[string]any `json:"history"`
+	Events  []map[string]any `json:"events"`
 }
 
 func runFakeCursorACPServer() {

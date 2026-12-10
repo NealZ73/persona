@@ -189,7 +189,7 @@ type cursorACPBridge struct {
 
 	mu          sync.Mutex
 	ctx         context.Context
-	defaultMode string // default permission mode for new sessions when no explicit permission_mode is passed
+	defaultMode string                       // default permission mode for new sessions when no explicit permission_mode is passed
 	sessions    map[string]*cursorACPSession // by Persona session ID (cursor-cli-<uuid>)
 	kept        map[string]bool
 	hubUp       bool
@@ -250,12 +250,12 @@ type cursorACPSession struct {
 	closedExplicitly bool
 	stopping         bool
 
-	proc       *cursorACPProc
-	lock       *cursorACPSessionLock
-	idleTimer  *time.Timer
-	turnCtx    context.Context
-	turnCancel context.CancelFunc
-	turnDone   chan struct{}
+	proc         *cursorACPProc
+	lock         *cursorACPSessionLock
+	idleTimer    *time.Timer
+	turnCtx      context.Context
+	turnCancel   context.CancelFunc
+	turnDone     chan struct{}
 	busy         bool
 	activeAsks   int
 	pendingPerms map[string]*cursorACPPendingPerm
@@ -268,12 +268,12 @@ type cursorACPSession struct {
 	images     map[string]*proto.Image
 	nextSeq    int
 	// Streaming accumulators flushed into items on kind switch or turn end.
-	curUser     strings.Builder
-	curThought  strings.Builder
-	curText     strings.Builder
-	toolCalls   map[string]*cursorACPToolCall
-	refusals    []string
-	queued      []cursorACPQueuedPrompt
+	curUser    strings.Builder
+	curThought strings.Builder
+	curText    strings.Builder
+	toolCalls  map[string]*cursorACPToolCall
+	refusals   []string
+	queued     []cursorACPQueuedPrompt
 
 	turnError          string
 	turnErrorKind      string

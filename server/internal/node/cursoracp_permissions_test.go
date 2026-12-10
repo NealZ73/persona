@@ -296,11 +296,11 @@ func TestCursorACPPermissionModePersistenceResumeAndLoad(t *testing.T) {
 
 	// Resume with explicit acceptEdits -> s.mode updates to acceptEdits and persists; mutating Bash now prompts (1 card).
 	resumeRaw, err := nodeCall(t, n2, "session.start", map[string]any{
-		"cwd":             workDir,
-		"launcher":        "cursor",
+		"cwd":               workDir,
+		"launcher":          "cursor",
 		"resume_session_id": wantSID,
-		"permission_mode": "acceptEdits",
-		"prompt":          "RUN_PERM resumed-accept-edits",
+		"permission_mode":   "acceptEdits",
+		"prompt":            "RUN_PERM resumed-accept-edits",
 	})
 	if err != nil {
 		t.Fatalf("session.start resume acceptEdits: %v", err)
@@ -1186,5 +1186,3 @@ func TestCursorACPDefaultPermissionModeAndResumePreservation(t *testing.T) {
 		t.Fatalf("explicit mode = %q, want %q", res3.Session.PermissionMode, proto.ModeDefault)
 	}
 }
-
-
