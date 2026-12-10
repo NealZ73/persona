@@ -51,6 +51,15 @@ import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.rowPadding
 import persona.core.designsystem.failureReasonText
 
+internal fun isCoreAutoEnabledTool(tool: DiscoveredToolView): Boolean {
+    val launcher = tool.launcher.trim()
+    val agent = tool.agent?.trim().orEmpty()
+    val source = tool.source.trim()
+    return launcher == "cursor" &&
+        (agent.isEmpty() || agent == "cursor") &&
+        (source.isEmpty() || source == "builtin" || source == "zshrc" || source == "path")
+}
+
 internal data class DiscoveredToolsUiState(
     val loading: Boolean = false,
     val unsupported: Boolean = false,
@@ -60,7 +69,9 @@ internal data class DiscoveredToolsUiState(
     val notice: ResText? = null,
 ) {
     val machinesWithTools: List<DiscoveredMachineView>
-        get() = view?.machines.orEmpty().filter { it.tools.isNotEmpty() }
+        get() = view?.machines.orEmpty()
+            .map { m -> m.copy(tools = m.tools.filterNot(::isCoreAutoEnabledTool)) }
+            .filter { it.tools.isNotEmpty() }
 }
 
 /**
@@ -133,7 +144,7 @@ internal class DiscoveredToolsModel(private val api: ExecutionConfig) {
 
 /**
  * Settings › Models › Discovered local tools (aligned with Web's `DiscoveredToolsCard.tsx`):
- * lists auto-scanned external tools per computer (such as Cursor, pi, runtime sockets, desktop apps)
+ * lists auto-scanned external tools per computer (such as pi, runtime sockets, desktop apps)
  * and lets the user enable or disable them in Persona.
  */
 @Composable

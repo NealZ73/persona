@@ -10,8 +10,10 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // cursorHistoryOf reads node.configure {"cursor_history"} from the calls, false when none carries it.
@@ -34,44 +36,64 @@ func cursorHistoryOf(t *testing.T, calls []devicewire.NodeCall) (on, found bool)
 	return false, false
 }
 
-// A computer's Cursor CLI history follows its Cursor launcher's opt-in: off until Cursor is switched on for it under
-// Settings › discovered tools (only for that computer), and the switch is pushed to an online node at once.
-func TestCursorHistoryFollowsTheDiscoveredOptIn(t *testing.T) {
-	s, _ := discoveredTestService(t)
+// Core cursor-agent detected on a computer turns on its Cursor CLI history automatically (unless hidden in
+// launchers.hidden). Computers without core cursor-agent stay off unless an external Cursor wrapper is opted in under
+// Settings › discovered tools, and opt-in changes are pushed to an online node at once.
+func TestCursorHistoryFollowsCoreAndExternalOptIn(t *testing.T) {
+	s, f := discoveredTestService(t)
 	ctx := context.Background()
 
-	for _, machine := range []string{"box-a", "box-b"} {
-		if on, found := cursorHistoryOf(t, s.models().NodeConnectCalls(ctx, machine)); !found || on {
-			t.Fatalf("%s: a new connection is told cursor_history false (found %v, on %v)", machine, found, on)
-		}
+	// box-a has built-in core cursor -> cursor_history is on automatically without opt-in.
+	if on, found := cursorHistoryOf(t, s.models().NodeConnectCalls(ctx, "box-a")); !found || !on {
+		t.Fatalf("box-a: core cursor should turn cursor_history on automatically (found %v, on %v)", found, on)
+	}
+	// box-b has no cursor launcher -> cursor_history stays off.
+	if on, found := cursorHistoryOf(t, s.models().NodeConnectCalls(ctx, "box-b")); !found || on {
+		t.Fatalf("box-b: without cursor, cursor_history should be false (found %v, on %v)", found, on)
+	}
+
+	// Add an external Cursor wrapper on box-b; it stays off until explicitly opted in.
+	f.zshrc["box-b"] = append(f.zshrc["box-b"], proto.Launcher{
+		Name: "cursor-custom", Agent: "cursor", Source: "zshrc", BaseURL: "https://gw.example.com",
+	})
+	if err := s.store().PutSetting(ctx, models.LaunchersZshrcKey, f.zshrc); err != nil {
+		t.Fatal(err)
+	}
+	if on, found := cursorHistoryOf(t, s.models().NodeConnectCalls(ctx, "box-b")); !found || on {
+		t.Fatalf("box-b: un-opted-in external cursor wrapper should keep cursor_history false (found %v, on %v)", found, on)
 	}
 
 	devs := &cursorDevs{machines: []devices.Summary{{ID: "box-a", Online: true}, {ID: "box-b", Online: true}}}
 	s.devs = devs
 
-	rec := request(s, http.MethodPut, "/api/v1/execution/discovered", `{"machine":"box-a","source":"zshrc","launcher":"cursor","enabled":true}`)
+	rec := request(s, http.MethodPut, "/api/v1/execution/discovered", `{"machine":"box-b","source":"zshrc","launcher":"cursor-custom","enabled":true}`)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("PUT enable cursor: %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("PUT enable cursor-custom: %d %s", rec.Code, rec.Body.String())
 	}
-	if on, _ := cursorHistoryOf(t, s.models().NodeConnectCalls(ctx, "box-a")); !on {
-		t.Fatal("box-a: on once Cursor is switched on for it")
+	if on, _ := cursorHistoryOf(t, s.models().NodeConnectCalls(ctx, "box-b")); !on {
+		t.Fatal("box-b: on once external cursor wrapper is switched on")
 	}
-	if on, _ := cursorHistoryOf(t, s.models().NodeConnectCalls(ctx, "box-b")); on {
-		t.Fatal("box-b: the opt-in is per computer")
-	}
-	waitUntil(t, func() bool { return devs.last("box-a") == "true" })
-	if got := devs.last("box-b"); got != "" {
-		t.Fatalf("only the computer whose opt-in changed is told: box-b got %q", got)
+	waitUntil(t, func() bool { return devs.last("box-b") == "true" })
+	if got := devs.last("box-a"); got != "" {
+		t.Fatalf("only the computer whose opt-in changed is told: box-a got %q", got)
 	}
 
-	rec = request(s, http.MethodPut, "/api/v1/execution/discovered", `{"machine":"box-a","source":"zshrc","launcher":"cursor","enabled":false}`)
+	rec = request(s, http.MethodPut, "/api/v1/execution/discovered", `{"machine":"box-b","source":"zshrc","launcher":"cursor-custom","enabled":false}`)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("PUT disable cursor: %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("PUT disable cursor-custom: %d %s", rec.Code, rec.Body.String())
+	}
+	if on, _ := cursorHistoryOf(t, s.models().NodeConnectCalls(ctx, "box-b")); on {
+		t.Fatal("box-b: off again once external cursor wrapper is switched off")
+	}
+	waitUntil(t, func() bool { return devs.last("box-b") == "false" })
+
+	// Hiding cursor in launchers.hidden turns off cursor_history for box-a too.
+	if err := s.store().PutSetting(ctx, models.LaunchersHiddenKey, []string{"cursor"}); err != nil {
+		t.Fatal(err)
 	}
 	if on, _ := cursorHistoryOf(t, s.models().NodeConnectCalls(ctx, "box-a")); on {
-		t.Fatal("box-a: off again once Cursor is switched off")
+		t.Fatal("box-a: hidden cursor should turn cursor_history off")
 	}
-	waitUntil(t, func() bool { return devs.last("box-a") == "false" })
 }
 
 // cursorDevs is a fleet whose nodes take node.configure and remember the cursor_history each was told.

@@ -38,8 +38,23 @@ struct DiscoveredToolsRoute: Hashable {}
 
     private var resolvedDeps: Deps { deps ?? .live }
 
+    static func isCoreAutoEnabled(_ tool: DiscoveredToolView) -> Bool {
+        let launcher = tool.launcher.trimmingCharacters(in: .whitespacesAndNewlines)
+        let agent = tool.agent?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let source = tool.source.trimmingCharacters(in: .whitespacesAndNewlines)
+        return launcher == "cursor"
+            && (agent.isEmpty || agent == "cursor")
+            && (source.isEmpty || source == "builtin" || source == "zshrc" || source == "path")
+    }
+
     var machinesWithTools: [DiscoveredMachineView] {
-        machines.filter { !$0.tools.isEmpty }
+        machines.compactMap { machine in
+            let filtered = machine.tools.filter { !Self.isCoreAutoEnabled($0) }
+            guard !filtered.isEmpty else { return nil }
+            var copy = machine
+            copy.tools = filtered
+            return copy
+        }
     }
 
     func load() async {

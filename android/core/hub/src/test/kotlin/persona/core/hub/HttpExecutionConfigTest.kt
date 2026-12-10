@@ -158,25 +158,25 @@ class HttpExecutionConfigTest {
             val exec = HttpExecutionConfig { path, method, body, _ ->
                 http.newCall(Request.Builder().url(server.url(path)).method(method, body).build()).execute()
             }
-            server.enqueue(MockResponse().setBody("""{"version":1,"tools":[],"machines":[{"machine":"mac-1","name":"Mac","online":true,"tools":[{"key":"shell:zshrc:cursor","machine":"mac-1","online":true,"launcher":"cursor","display_name":"Cursor","agent":"cursor","source":"zshrc","source_kind":"shell_path","enabled":false}]}],"entries":[]}"""))
+            server.enqueue(MockResponse().setBody("""{"version":1,"tools":[],"machines":[{"machine":"mac-1","name":"Mac","online":true,"tools":[{"key":"shell:zshrc:pi","machine":"mac-1","online":true,"launcher":"pi","display_name":"pi","agent":"pi","source":"zshrc","source_kind":"shell_path","enabled":false}]}],"entries":[]}"""))
             val view = exec.discovered()
             assertEquals(1, view?.machines?.size)
-            assertEquals("cursor", view?.machines?.first()?.tools?.first()?.launcher)
+            assertEquals("pi", view?.machines?.first()?.tools?.first()?.launcher)
             assertEquals("/api/v1/execution/discovered", server.takeRequest().path)
 
             server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":"not found"}"""))
             assertNull(exec.discovered("mac-1"))
             assertEquals("/api/v1/execution/discovered?machine=mac-1", server.takeRequest().path)
 
-            server.enqueue(MockResponse().setBody("""{"ok":true,"version":1,"tools":[],"machines":[{"machine":"mac-1","name":"Mac","online":true,"tools":[{"key":"shell:zshrc:cursor","machine":"mac-1","online":true,"launcher":"cursor","display_name":"Cursor","agent":"cursor","source":"zshrc","source_kind":"shell_path","enabled":true}]}],"entries":[]}"""))
-            val saved = exec.saveDiscovered(DiscoveredOptInUpdate(machine = "mac-1", source = "zshrc", launcher = "cursor", enabled = true))
+            server.enqueue(MockResponse().setBody("""{"ok":true,"version":1,"tools":[],"machines":[{"machine":"mac-1","name":"Mac","online":true,"tools":[{"key":"shell:zshrc:pi","machine":"mac-1","online":true,"launcher":"pi","display_name":"pi","agent":"pi","source":"zshrc","source_kind":"shell_path","enabled":true}]}],"entries":[]}"""))
+            val saved = exec.saveDiscovered(DiscoveredOptInUpdate(machine = "mac-1", source = "zshrc", launcher = "pi", enabled = true))
             assertTrue(saved.machines.first().tools.first().enabled)
             val putReq = server.takeRequest()
             assertEquals("PUT", putReq.method)
             assertEquals("/api/v1/execution/discovered", putReq.path)
             val putBody = JsonCodec.parseToJsonElement(putReq.body.readUtf8()).jsonObject
             assertEquals("mac-1", putBody["machine"]?.jsonPrimitive?.content)
-            assertEquals("cursor", putBody["launcher"]?.jsonPrimitive?.content)
+            assertEquals("pi", putBody["launcher"]?.jsonPrimitive?.content)
             assertEquals("true", putBody["enabled"]?.jsonPrimitive?.content)
 
             val providers = HttpProviderSetup { path, method, body, _ ->

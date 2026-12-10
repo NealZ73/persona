@@ -3,33 +3,34 @@ package models
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Cursor CLI history (docs/integrations/runtimes.md "Cursor CLI history"): a node reads the Cursor CLI conversations
-// under ~/.cursor only while Cursor is switched on for its computer under Settings › discovered tools
-// (execution.discovered_opt_in). The manager tells it with node.configure {"cursor_history": bool}: right after a new
-// connection (NodeConnectCalls) and whenever the opt-in changes (updateDiscoveredOptIn). A node never decides the
-// opt-in itself; an older node ignores the field and keeps listing nothing.
+// under ~/.cursor when an active Cursor launcher is present on that computer (core cursor-agent automatically once
+// detected unless hidden in launchers.hidden, or an opted-in external Cursor wrapper under execution.discovered_opt_in).
+// The manager tells it with node.configure {"cursor_history": bool}: right after a new connection (NodeConnectCalls)
+// and whenever the opt-in changes (updateDiscoveredOptIn). A node never decides this itself; an older node ignores the
+// field and keeps listing nothing.
 
 // cursorHistoryField is the node.configure field (server/internal/node/cursor_history.go).
 const cursorHistoryField = "cursor_history"
 
-// cursorShellLauncher is the launcher a node registers for a cursor-agent on its PATH (node/launchers.go).
-var cursorShellLauncher = proto.Launcher{Name: "cursor", Agent: "cursor", Source: "zshrc", DisplayName: "Cursor"}
-
-// cursorHistoryAllowed: some Cursor launcher of the machine is switched on. The machine's last-seen launchers are
-// asked first (a Cursor found another way has its own source), then the launcher every node registers for Cursor.
+// cursorHistoryAllowed reports whether some active, unhidden Cursor launcher is present on the machine.
 func (c *Component) cursorHistoryAllowed(ctx context.Context, machine string) bool {
+	hidden := c.HiddenLaunchers(ctx)
 	for _, l := range c.discoveredSeenSnapshot(ctx)[machine] {
-		if l.Agent == "cursor" && c.IsDiscoveredAllowed(ctx, machine, l) {
+		if l.Agent != "cursor" || slices.Contains(hidden, l.Name) {
+			continue
+		}
+		if c.IsDiscoveredAllowed(ctx, machine, l) {
 			return true
 		}
 	}
-	return c.IsDiscoveredAllowed(ctx, machine, cursorShellLauncher)
+	return false
 }
 
 // CursorHistoryNodeCall is the node.configure call that turns the machine's Cursor CLI history on or off.

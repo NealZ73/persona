@@ -674,10 +674,11 @@ to use terminal panes, hooks, and the disk history reader below.
 
 ### Cursor CLI history
 
-The node reads Cursor CLI conversations itself, with no companion to keep running, once Cursor
-is switched on for that computer under **Settings › Discovered tools**
-(`execution.discovered_opt_in`). The manager sends `node.configure {"cursor_history": bool}` on
-every new connection and whenever the opt-in changes. Until it says `true`, the node reads nothing
+The node reads Cursor CLI conversations itself, with no companion to keep running, once an active
+Cursor launcher is present on that computer (the core `cursor-agent` launcher automatically once
+detected unless hidden in `launchers.hidden`, or an opted-in external Cursor wrapper under
+**Settings › Discovered tools** / `execution.discovered_opt_in`). The manager sends
+`node.configure {"cursor_history": bool}` on every new connection and whenever the opt-in changes. Until it says `true`, the node reads nothing
 under `~/.cursor`, and a full configuration without the field turns the reader off, so an older
 manager leaves the old behavior. The node reads the same files as the companion: chat metadata
 under `chats/<workspace>/<id>/` (`meta.json` with `hasConversation` and an absolute `cwd`, plus

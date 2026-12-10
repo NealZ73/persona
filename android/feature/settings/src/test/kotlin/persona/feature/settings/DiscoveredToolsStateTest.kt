@@ -48,6 +48,18 @@ class DiscoveredToolsStateTest {
                             enabled = false,
                         ),
                         DiscoveredToolView(
+                            key = "shell:zshrc:pi",
+                            machine = "mac-1",
+                            machineName = "Studio Mac",
+                            online = true,
+                            launcher = "pi",
+                            displayName = "pi",
+                            agent = "pi",
+                            source = "zshrc",
+                            sourceKind = "shell_path",
+                            enabled = false,
+                        ),
+                        DiscoveredToolView(
                             key = "shell:zshrc:hidden-tool",
                             machine = "mac-1",
                             online = true,
@@ -102,7 +114,7 @@ class DiscoveredToolsStateTest {
     }
 
     @Test
-    fun loadsDiscoveredToolsAndFiltersEmptyMachines() = runTest {
+    fun loadsDiscoveredToolsHidesCoreCursorAndFiltersEmptyMachines() = runTest {
         val fake = FakeExecution()
         val model = DiscoveredToolsModel(fake)
         model.load()
@@ -110,7 +122,9 @@ class DiscoveredToolsStateTest {
         assertFalse(model.state.value.unsupported)
         assertNull(model.state.value.error)
         assertEquals(1, model.state.value.machinesWithTools.size)
-        assertEquals("cursor", model.state.value.machinesWithTools.first().tools.first().launcher)
+        val launchers = model.state.value.machinesWithTools.first().tools.map { it.launcher }
+        assertFalse(launchers.contains("cursor"))
+        assertEquals(listOf("pi", "hidden-tool"), launchers)
     }
 
     @Test
@@ -124,21 +138,21 @@ class DiscoveredToolsStateTest {
     }
 
     @Test
-    fun togglingCursorEnablesItAndRefusesHiddenTool() = runTest {
+    fun togglingExternalToolEnablesItAndRefusesHiddenTool() = runTest {
         val fake = FakeExecution()
         val model = DiscoveredToolsModel(fake)
         model.load()
 
         val tools = model.state.value.machinesWithTools.first().tools
-        val cursor = tools[0]
+        val pi = tools[0]
         val hidden = tools[1]
 
         assertFalse(model.toggle(hidden, true))
         assertNull(fake.lastUpdate)
 
-        assertTrue(model.toggle(cursor, true))
+        assertTrue(model.toggle(pi, true))
         assertEquals("mac-1", fake.lastUpdate?.machine)
-        assertEquals("cursor", fake.lastUpdate?.launcher)
+        assertEquals("pi", fake.lastUpdate?.launcher)
         assertEquals(true, fake.lastUpdate?.enabled)
         assertTrue(model.state.value.machinesWithTools.first().tools.first().enabled)
         assertNotNull(model.state.value.notice)

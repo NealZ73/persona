@@ -28,6 +28,18 @@ struct DiscoveredToolsModelTests {
               "enabled": false
             },
             {
+              "key": "shell:zshrc:pi",
+              "machine": "mac-1",
+              "machine_name": "Studio Mac",
+              "online": true,
+              "launcher": "pi",
+              "display_name": "pi",
+              "agent": "pi",
+              "source": "zshrc",
+              "source_kind": "shell_path",
+              "enabled": false
+            },
+            {
               "key": "shell:zshrc:hidden-tool",
               "machine": "mac-1",
               "online": true,
@@ -50,7 +62,7 @@ struct DiscoveredToolsModelTests {
     }
     """#
 
-    @Test func loadsDiscoveredToolsAndFiltersEmptyMachines() async {
+    @Test func loadsDiscoveredToolsHidesCoreCursorAndFiltersEmptyMachines() async {
         let hub = FakeHub()
         hub.on("GET", "/api/v1/execution/discovered", json: Self.discoveredJSON)
         let model = DiscoveredToolsModel(deps: .init(api: { hub.client }))
@@ -58,7 +70,9 @@ struct DiscoveredToolsModelTests {
 
         #expect(model.loaded && !model.unsupported && model.error == nil)
         #expect(model.machinesWithTools.count == 1)
-        #expect(model.machinesWithTools.first?.tools.first?.launcher == "cursor")
+        let launchers = model.machinesWithTools.first?.tools.map(\.launcher) ?? []
+        #expect(!launchers.contains("cursor"))
+        #expect(launchers == ["pi", "hidden-tool"])
     }
 
     @Test func olderHub404MarksUnsupportedWithoutError() async {
@@ -73,7 +87,7 @@ struct DiscoveredToolsModelTests {
         #expect(model.machinesWithTools.isEmpty)
     }
 
-    @Test func toggleEnablesCursorAndRefusesHiddenTool() async throws {
+    @Test func toggleEnablesExternalToolAndRefusesHiddenTool() async throws {
         let hub = FakeHub()
         hub.on("GET", "/api/v1/execution/discovered", json: Self.discoveredJSON)
         let enabledJSON = Self.discoveredJSON.replacingOccurrences(of: #""enabled": false"#, with: #""enabled": true"#)
@@ -84,13 +98,13 @@ struct DiscoveredToolsModelTests {
         await model.load()
 
         let tools = try #require(model.machinesWithTools.first?.tools)
-        let cursor = tools[0]
+        let pi = tools[0]
         let hidden = tools[1]
 
         #expect(!(await model.toggle(hidden, enabled: true)))
         #expect(hub.sent("PUT", "/api/v1/execution/discovered").isEmpty)
 
-        #expect(await model.toggle(cursor, enabled: true))
+        #expect(await model.toggle(pi, enabled: true))
         #expect(refreshed == 1)
         #expect(model.machinesWithTools.first?.tools.first?.enabled == true)
         #expect(hub.sent("PUT", "/api/v1/execution/discovered").count == 1)
