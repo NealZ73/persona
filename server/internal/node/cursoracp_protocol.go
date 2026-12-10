@@ -244,8 +244,9 @@ type acpSessionUpdate struct {
 	RawInput      json.RawMessage `json:"rawInput,omitempty"`
 	RawOutput     json.RawMessage `json:"rawOutput,omitempty"`
 	Locations     []acpLocation   `json:"locations,omitempty"`
-	Entries       []acpPlanEntry  `json:"entries,omitempty"`
-	CurrentModeID string          `json:"currentModeId,omitempty"`
+	Entries       []acpPlanEntry    `json:"entries,omitempty"`
+	CurrentModeID string            `json:"currentModeId,omitempty"`
+	ConfigOptions []acpConfigOption `json:"configOptions,omitempty"`
 }
 
 type acpContentBlock struct {

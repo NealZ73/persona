@@ -39,6 +39,7 @@ type fakeACPState struct {
 	Model    string                   `json:"model"`
 	Mode     string                   `json:"mode"`
 	Effort   string                   `json:"effort"`
+	Context  string                   `json:"context"`
 	History  []map[string]any         `json:"history"`
 	Events   []map[string]any         `json:"events"`
 }
@@ -67,6 +68,7 @@ func runFakeCursorACPServer() {
 	cwd, _ := os.Getwd()
 	appendCursorACPTrace(traceFile, map[string]any{
 		"event":          "spawn",
+		"pid":            os.Getpid(),
 		"cwd":            cwd,
 		"model_flag":     startupModel,
 		"herdr_pane_id":  os.Getenv("HERDR_PANE_ID"),
@@ -135,9 +137,13 @@ func runFakeCursorACPServer() {
 			if eff == "" {
 				eff = "medium"
 			}
+			ctxVal := st.Context
+			if ctxVal == "" {
+				ctxVal = "300k"
+			}
 			opts = append(opts,
 				map[string]any{
-					"id": "context", "name": "Context", "category": "model_config", "type": "select", "currentValue": "300k",
+					"id": "context", "name": "Context", "category": "model_config", "type": "select", "currentValue": ctxVal,
 					"options": []map[string]any{{"value": "300k", "name": "300k"}, {"value": "1m", "name": "1m"}},
 				},
 				map[string]any{
@@ -236,7 +242,12 @@ func runFakeCursorACPServer() {
 			}
 			_ = json.Unmarshal(msg.Params, &p)
 			uuid := "11111111-2222-4333-8444-555555555555"
-			if fixed := os.Getenv("FAKE_CURSOR_ACP_UUID"); fixed != "" {
+			if fixed := os.Getenv("FAKE_CURSOR_ACP_UUID"); fixed == "random" {
+				pid := uint32(os.Getpid())
+				ns := uint64(time.Now().UnixNano())
+				uuid = fmt.Sprintf("%08x-%04x-4%03x-8%03x-%012x",
+					pid, uint16(ns>>32), uint16(ns>>20)&0x0fff, uint16(ns>>8)&0x0fff, ns&0xffffffffffff)
+			} else if fixed != "" {
 				uuid = fixed
 			}
 			initModel := startupModel
@@ -404,11 +415,25 @@ func runFakeCursorACPServer() {
 			}
 			_ = json.Unmarshal(msg.Params, &p)
 			appendCursorACPTrace(traceFile, map[string]any{"event": "session/set_config_option", "configId": p.ConfigID, "value": p.Value})
+			if p.ConfigID == "model" && os.Getenv("FAKE_CURSOR_ACP_REJECT_MODEL") == "1" {
+				replyErr(-32602, "rejected model "+p.Value)
+				return
+			}
 			sessionMu.Lock()
 			var respOpts any = []any{}
 			if curSession != nil {
 				if p.ConfigID == "model" {
 					curSession.Model = p.Value
+					curSession.Context = ""
+					// Real cursor-agent resets model-scoped thought_level when switching models
+					// unless explicitly set next. Keep "medium" as the default for models with effort.
+					if p.Value == "auto-smart" {
+						curSession.Effort = ""
+					} else {
+						curSession.Effort = "medium"
+					}
+				} else if p.ConfigID == "context" {
+					curSession.Context = p.Value
 				} else {
 					curSession.Effort = p.Value
 				}

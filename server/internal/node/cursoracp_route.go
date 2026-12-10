@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"os"
@@ -101,6 +102,10 @@ func (n *Node) tryStartCursorACP(ctx context.Context, host, inPane, resume, laun
 		n.runtimes.mu.Unlock()
 	}
 
+	if strings.EqualFold(strings.TrimSpace(rp.Model), "default") {
+		rp.Model = ""
+	}
+
 	// Resuming a known Cursor ACP session routes directly to cursor-acp.
 	if resume != "" {
 		if !n.isCursorACPSession(resume) {
@@ -108,6 +113,11 @@ func (n *Node) tryStartCursorACP(ctx context.Context, host, inPane, resume, laun
 		}
 		if h == nil {
 			return nil, refusal(codeCursorACPUnavailable, "Cursor ACP runtime is not connected to resume this session.", nil), true
+		}
+		if rp.Model != "" {
+			if concrete, err := n.cursorPaneStartModel(ctx, cmp.Or(launcher, cursorAgent), rp.Model, rp.Effort); err == nil && concrete != "" {
+				rp.Model = concrete
+			}
 		}
 		rp.Resume = resume
 		s, _, err := n.runtimeStartOn(startCtx, h, rp)
@@ -126,12 +136,14 @@ func (n *Node) tryStartCursorACP(ctx context.Context, host, inPane, resume, laun
 	}
 
 	// Resolve folded model + effort into concrete `--model` ID before starting ACP.
+	// If the CLI model catalog is unavailable (e.g. cursor-agent not in PATH during tests),
+	// still let cursor-acp validate and apply (model, effort) against live ACP configOptions.
 	if rp.Model != "" {
-		concrete, err := n.cursorPaneStartModel(ctx, launcher, rp.Model, rp.Effort)
-		if err != nil {
+		if concrete, err := n.cursorPaneStartModel(ctx, launcher, rp.Model, rp.Effort); err == nil && concrete != "" {
+			rp.Model = concrete
+		} else if err != nil && h == nil {
 			return nil, err, true
 		}
-		rp.Model = concrete
 	}
 
 	if h == nil {

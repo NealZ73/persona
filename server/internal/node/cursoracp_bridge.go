@@ -218,6 +218,11 @@ type cursorACPSession struct {
 	modeGen          uint64 // Monotonic counter incremented on explicit mode updates
 	model            string
 	effort           string
+	modelGen         uint64 // Monotonic counter incremented on explicit model/effort updates
+	acpModel         string // Authoritative ACP base model currentValue from ConfigOptions
+	acpThought       string // Authoritative ACP raw thought_level currentValue from ConfigOptions
+	acpFast          bool   // Authoritative ACP fast currentValue == "true"
+	acpContext       string // Authoritative ACP context currentValue (e.g. "300k", "1m")
 	modelConfigID    string
 	modelValues      []acpConfigOptionValue
 	thoughtConfigID  string
@@ -591,6 +596,9 @@ func (s *cursorACPSession) rowMap() map[string]any {
 	if s.effort != "" {
 		row["effort"] = s.effort
 	}
+	if efforts := cursorACPEffortList(s.thoughtValues); len(efforts) > 0 {
+		row["efforts"] = efforts
+	}
 	if s.lastText != "" {
 		row["last_text"] = s.lastText
 	}
@@ -669,7 +677,25 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 			}
 			s.mu.Lock()
 			s.mode = mode
+			s.modeGen++
 			s.persistStateLocked()
+			s.mu.Unlock()
+		}
+		reqModel := normalizeCursorACPModelParam(p.Model)
+		reqEffort := strings.TrimSpace(p.Effort)
+		if reqModel != "" || reqEffort != "" {
+			// Seed requested model/effort before ensureLoaded when unloaded so the respawned
+			// cursor-agent acp subprocess receives the matching --model flag too.
+			s.mu.Lock()
+			if s.proc == nil || !s.proc.Alive() {
+				if reqModel != "" {
+					s.model = reqModel
+				}
+				if reqEffort != "" {
+					s.effort = normalizeCursorACPEffort(reqEffort)
+				}
+				s.modelGen++
+			}
 			s.mu.Unlock()
 		}
 		if err := b.ensureLoaded(ctx, s); err != nil {
@@ -680,10 +706,13 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 				return nil, mapCursorACPError(err)
 			}
 		}
-		if strings.TrimSpace(p.Model) != "" || strings.TrimSpace(p.Effort) != "" {
-			if err := b.applySessionModelAndEffort(ctx, s, strings.TrimSpace(p.Model), strings.TrimSpace(p.Effort)); err != nil {
-				b.logf("cursor-acp %s: apply resume model=%q effort=%q: %v", s.id, p.Model, p.Effort, err)
+		if reqModel != "" || reqEffort != "" {
+			if err := b.applySessionModelAndEffort(ctx, s, reqModel, reqEffort); err != nil {
+				return nil, mapCursorACPError(err)
 			}
+			s.mu.Lock()
+			s.persistStateLocked()
+			s.mu.Unlock()
 		}
 		if strings.TrimSpace(p.Prompt) != "" || len(p.Images) > 0 {
 			if _, err := b.enqueuePrompt(s, p.Prompt, p.Images); err != nil {
@@ -712,15 +741,15 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 			return nil, &rpc.Error{Code: "unsupported", Message: "unsupported permission mode: " + p.PermissionMode}
 		}
 	}
-	model := strings.TrimSpace(p.Model)
+	model := normalizeCursorACPModelParam(p.Model)
 	effort := strings.TrimSpace(p.Effort)
 
 	// Spawn a dedicated cursor-agent acp subprocess with cmd.Dir = cwd and --model <concrete>.
+	// Leave s.model / s.effort empty until session/new reports ACP's authoritative configOptions
+	// and applySessionModelAndEffort verifies any explicitly requested model/effort.
 	s := &cursorACPSession{
 		cwd:       cwd,
 		mode:      mode,
-		model:     model,
-		effort:    effort,
 		status:    proto.StatusIdle,
 		updatedAt: time.Now().UTC(),
 		toolCalls: make(map[string]*cursorACPToolCall),
@@ -778,7 +807,6 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 	if s.acpMode == "" {
 		s.acpMode = "agent"
 	}
-	s.persistStateLocked()
 	s.mu.Unlock()
 
 	// Apply requested ACP mode (e.g., plan mode) before the first turn.
@@ -787,9 +815,18 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 	}
 	// Apply requested model and/or effort via ACP config options (cursor-agent acp ignores
 	// --model on session/new and uses parameterizedModelPicker config options instead).
+	// Fail loudly rather than silently starting on Cursor's global default while reporting the requested model.
 	if model != "" || effort != "" {
 		if err := b.applySessionModelAndEffort(ctx, s, model, effort); err != nil {
-			b.logf("cursor-acp %s: apply model=%q effort=%q: %v", sid, model, effort, err)
+			s.mu.Lock()
+			s.proc = nil
+			s.lock = nil
+			s.mu.Unlock()
+			proc.Close()
+			if lock != nil {
+				lock.Release()
+			}
+			return nil, mapCursorACPError(err)
 		}
 	}
 	s.mu.Lock()
@@ -817,9 +854,11 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 
 func (b *cursorACPBridge) handleSend(ctx context.Context, params json.RawMessage) (any, error) {
 	var p struct {
-		SessionID string        `json:"session_id"`
-		Text      string        `json:"text"`
-		Images    []proto.Image `json:"images"`
+		SessionID      string        `json:"session_id"`
+		Text           string        `json:"text"`
+		Images         []proto.Image `json:"images"`
+		FallbackModel  string        `json:"fallback_model"`
+		FallbackEffort string        `json:"fallback_effort"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, &rpc.Error{Code: "invalid_params", Message: err.Error()}
@@ -830,6 +869,19 @@ func (b *cursorACPBridge) handleSend(ctx context.Context, params json.RawMessage
 	s, err := b.getOrDiscoverSession(p.SessionID)
 	if err != nil {
 		return nil, err
+	}
+	if fbModel := normalizeCursorACPModelParam(p.FallbackModel); fbModel != "" {
+		// Recover a legacy session's recorded model (e.g. from node state when
+		// .persona-acp-state.json didn't exist yet) before ensureLoaded spawns ACP.
+		s.mu.Lock()
+		if s.model == "" {
+			s.model = fbModel
+			if fbEffort := strings.TrimSpace(p.FallbackEffort); fbEffort != "" && s.effort == "" {
+				s.effort = normalizeCursorACPEffort(fbEffort)
+			}
+			s.modelGen++
+		}
+		s.mu.Unlock()
 	}
 	if err := b.ensureLoaded(ctx, s); err != nil {
 		return nil, mapCursorACPError(err)
@@ -991,7 +1043,9 @@ func (b *cursorACPBridge) handleModes(ctx context.Context, params json.RawMessag
 			return nil, &rpc.Error{Code: "unsupported", Message: "unsupported permission mode: " + p.PermissionMode}
 		}
 	}
-	wantModelOrEffort := strings.TrimSpace(p.Model) != "" || strings.TrimSpace(p.Effort) != ""
+	reqModel := normalizeCursorACPModelParam(p.Model)
+	reqEffort := strings.TrimSpace(p.Effort)
+	wantModelOrEffort := reqModel != "" || reqEffort != ""
 	if wantModelOrEffort {
 		if err := b.ensureLoaded(ctx, s); err != nil {
 			return nil, mapCursorACPError(err)
@@ -1003,7 +1057,7 @@ func (b *cursorACPBridge) handleModes(ctx context.Context, params json.RawMessag
 		}
 	}
 	if wantModelOrEffort {
-		if err := b.applySessionModelAndEffort(ctx, s, strings.TrimSpace(p.Model), strings.TrimSpace(p.Effort)); err != nil {
+		if err := b.applySessionModelAndEffort(ctx, s, reqModel, reqEffort); err != nil {
 			return nil, mapCursorACPError(err)
 		}
 		s.mu.Lock()
@@ -1179,6 +1233,7 @@ func (b *cursorACPBridge) ensureLoaded(ctx context.Context, s *cursorACPSession)
 	cwd := s.cwd
 	model := s.model
 	effort := s.effort
+	modelGen := s.modelGen
 	uuid := s.uuid
 	dir := s.dir
 	storeDB := s.storeDB
@@ -1278,6 +1333,11 @@ func (b *cursorACPBridge) ensureLoaded(ctx context.Context, s *cursorACPSession)
 	} else if s.mode == "" {
 		s.mode = proto.ModeDefault
 	}
+	if s.modelGen != modelGen {
+		// A model/effort change landed while session/load was in flight; preserve the newer values.
+		model = s.model
+		effort = s.effort
+	}
 	if s.status == proto.StatusOffline {
 		s.status = proto.StatusIdle
 	}
@@ -1288,6 +1348,14 @@ func (b *cursorACPBridge) ensureLoaded(ctx context.Context, s *cursorACPSession)
 	if model != "" || effort != "" {
 		if err := b.applySessionModelAndEffort(ctx, s, model, effort); err != nil {
 			b.logf("cursor-acp %s: re-apply model=%q effort=%q after load: %v", s.id, model, effort, err)
+			// Truthfully report what Cursor ACP is actually running instead of showing stale values.
+			s.mu.Lock()
+			s.syncModelFromConfigLocked()
+			s.mu.Unlock()
+		} else {
+			s.mu.Lock()
+			s.persistStateLocked()
+			s.mu.Unlock()
 		}
 	}
 	b.armIdleTimer(s)
@@ -1304,6 +1372,55 @@ func (s *cursorACPSession) persistStateLocked() {
 		Model:          strings.TrimSpace(s.model),
 		Effort:         normalizeCursorACPEffort(s.effort),
 	})
+}
+
+func normalizeCursorACPModelParam(raw string) string {
+	m := strings.TrimSpace(raw)
+	if strings.EqualFold(m, "default") {
+		return ""
+	}
+	return m
+}
+
+func cursorACPCanonicalModel(baseModel, rawThought string, fast, ctx1M bool) string {
+	m := strings.TrimSpace(baseModel)
+	if m == "" {
+		return ""
+	}
+	if t := strings.ToLower(strings.TrimSpace(rawThought)); t != "" {
+		m += "-" + t
+	}
+	if fast {
+		m += "-fast"
+	}
+	if ctx1M {
+		m += "[1m]"
+	}
+	return m
+}
+
+func cursorACPEffortList(vals []acpConfigOptionValue) []string {
+	if len(vals) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(vals))
+	for _, v := range vals {
+		norm := normalizeCursorACPEffort(v.Value)
+		if norm == "" || slices.Contains(out, norm) {
+			continue
+		}
+		out = append(out, norm)
+	}
+	return out
+}
+
+func (s *cursorACPSession) syncModelFromConfigLocked() {
+	if s.acpModel == "" {
+		return
+	}
+	ctx1M := strings.EqualFold(s.acpContext, "1m") && len(s.contextValues) > 1
+	s.model = cursorACPCanonicalModel(s.acpModel, s.acpThought, s.acpFast, ctx1M)
+	s.effort = normalizeCursorACPEffort(s.acpThought)
 }
 
 func (s *cursorACPSession) applySessionMetadataLocked(modes *acpModesState, models *acpModelsState, opts []acpConfigOption) {
@@ -1333,12 +1450,15 @@ func (s *cursorACPSession) applySessionMetadataLocked(modes *acpModesState, mode
 		}
 	}
 	if len(opts) > 0 {
-		// Reset per-model config option metadata so switching models never retains stale option IDs.
+		// Reset per-model config option metadata so switching models never retains stale option IDs or values.
 		s.thoughtConfigID = ""
 		s.thoughtValues = nil
+		s.acpThought = ""
 		s.fastConfigID = ""
+		s.acpFast = false
 		s.contextConfigID = ""
 		s.contextValues = nil
+		s.acpContext = ""
 	}
 	for _, opt := range opts {
 		cat := strings.ToLower(strings.TrimSpace(opt.Category))
@@ -1347,21 +1467,28 @@ func (s *cursorACPSession) applySessionMetadataLocked(modes *acpModesState, mode
 		case cat == "thought_level" || id == "reasoning_effort" || id == "reasoning" || id == "thinking" || id == "effort" || id == "thought_level":
 			s.thoughtConfigID = opt.ID
 			s.thoughtValues = slices.Clone(opt.Options)
+			s.acpThought = strings.TrimSpace(opt.CurrentValue)
 			if opt.CurrentValue != "" && s.effort == "" {
 				s.effort = normalizeCursorACPEffort(opt.CurrentValue)
 			}
 		case cat == "model" || id == "model":
 			s.modelConfigID = opt.ID
 			s.modelValues = slices.Clone(opt.Options)
+			s.acpModel = strings.TrimSpace(opt.CurrentValue)
 			if opt.CurrentValue != "" && s.model == "" {
 				s.model = opt.CurrentValue
 			}
 		case id == "fast":
 			s.fastConfigID = opt.ID
+			s.acpFast = strings.EqualFold(strings.TrimSpace(opt.CurrentValue), "true")
 		case id == "context":
 			s.contextConfigID = opt.ID
 			s.contextValues = slices.Clone(opt.Options)
+			s.acpContext = strings.TrimSpace(opt.CurrentValue)
 		}
+	}
+	if s.acpModel != "" && s.model == "" {
+		s.syncModelFromConfigLocked()
 	}
 }
 
@@ -1514,7 +1641,7 @@ func (b *cursorACPBridge) setConfigOption(ctx context.Context, s *cursorACPSessi
 }
 
 func (b *cursorACPBridge) applySessionModelAndEffort(ctx context.Context, s *cursorACPSession, reqModel, reqEffort string) error {
-	reqModel = strings.TrimSpace(reqModel)
+	reqModel = normalizeCursorACPModelParam(reqModel)
 	reqEffort = strings.TrimSpace(reqEffort)
 	if reqModel == "" && reqEffort == "" {
 		return nil
@@ -1532,10 +1659,12 @@ func (b *cursorACPBridge) applySessionModelAndEffort(ctx context.Context, s *cur
 	// fast, and context options from the returned configOptions.
 	if proc != nil && proc.Alive() && modelConfigID != "" && len(modelValues) > 0 {
 		baseModel, eff, wantFast, want1M := resolveParameterizedCursorModel(reqModel, reqEffort, modelValues)
+		usedParamModel := reqModel == ""
 		if reqModel != "" && baseModel != "" {
 			if err := b.setConfigOption(ctx, s, proc, uuid, modelConfigID, baseModel); err != nil {
 				return err
 			}
+			usedParamModel = true
 		} else if reqModel != "" {
 			// Model wasn't in parameterized modelValues; fall back to session/set_model.
 			if err := b.applySessionModel(ctx, s, reqModel); err != nil {
@@ -1546,36 +1675,84 @@ func (b *cursorACPBridge) applySessionModelAndEffort(ctx context.Context, s *cur
 		thoughtID := s.thoughtConfigID
 		thoughtVals := slices.Clone(s.thoughtValues)
 		fastID := s.fastConfigID
+		curFast := s.acpFast
 		ctxID := s.contextConfigID
 		ctxVals := slices.Clone(s.contextValues)
+		curContext := s.acpContext
+		activeModel := cmp.Or(baseModel, s.acpModel, reqModel)
 		s.mu.Unlock()
 
-		if eff != "" && thoughtID != "" {
-			if matched, ok := matchCursorACPEffortOption(eff, thoughtVals); ok {
-				if err := b.setConfigOption(ctx, s, proc, uuid, thoughtID, matched); err != nil {
-					return err
+		if eff != "" {
+			if thoughtID == "" {
+				if usedParamModel && reqModel != "" {
+					s.mu.Lock()
+					s.syncModelFromConfigLocked()
+					s.modelGen++
+					s.rev++
+					s.mu.Unlock()
+				}
+				return &rpc.Error{
+					Code:    "unsupported",
+					Message: fmt.Sprintf("model %s does not support effort selection", activeModel),
 				}
 			}
+			matched, ok := matchCursorACPEffortOption(eff, thoughtVals)
+			if !ok {
+				if usedParamModel && reqModel != "" {
+					s.mu.Lock()
+					s.syncModelFromConfigLocked()
+					s.modelGen++
+					s.rev++
+					s.mu.Unlock()
+				}
+				return &rpc.Error{
+					Code:    "unsupported",
+					Message: fmt.Sprintf("unsupported effort %q for model %s", eff, activeModel),
+				}
+			}
+			if err := b.setConfigOption(ctx, s, proc, uuid, thoughtID, matched); err != nil {
+				return err
+			}
 		}
-		if wantFast && fastID != "" {
-			_ = b.setConfigOption(ctx, s, proc, uuid, fastID, "true")
+		if reqModel != "" && fastID != "" && wantFast != curFast {
+			val := "false"
+			if wantFast {
+				val = "true"
+			}
+			_ = b.setConfigOption(ctx, s, proc, uuid, fastID, val)
 		}
-		if want1M && ctxID != "" {
-			for _, v := range ctxVals {
-				if strings.EqualFold(v.Value, "1m") {
-					_ = b.setConfigOption(ctx, s, proc, uuid, ctxID, v.Value)
-					break
+		if reqModel != "" && ctxID != "" {
+			if want1M && !strings.EqualFold(curContext, "1m") {
+				for _, v := range ctxVals {
+					if strings.EqualFold(v.Value, "1m") {
+						_ = b.setConfigOption(ctx, s, proc, uuid, ctxID, v.Value)
+						break
+					}
+				}
+			} else if !want1M && strings.EqualFold(curContext, "1m") {
+				for _, v := range ctxVals {
+					if !strings.EqualFold(v.Value, "1m") {
+						_ = b.setConfigOption(ctx, s, proc, uuid, ctxID, v.Value)
+						break
+					}
 				}
 			}
 		}
 
 		s.mu.Lock()
-		if reqModel != "" {
-			s.model = reqModel
+		if usedParamModel && s.acpModel != "" {
+			// Derive canonical s.model & s.effort directly from ACP's authoritative ConfigOptions
+			// so App display, persisted state, and respawn --model always match Cursor's real runtime state.
+			s.syncModelFromConfigLocked()
+		} else {
+			if reqModel != "" {
+				s.model = reqModel
+			}
+			if eff != "" {
+				s.effort = normalizeCursorACPEffort(eff)
+			}
 		}
-		if eff != "" {
-			s.effort = normalizeCursorACPEffort(eff)
-		}
+		s.modelGen++
 		s.rev++
 		s.mu.Unlock()
 		return nil
@@ -1592,6 +1769,9 @@ func (b *cursorACPBridge) applySessionModelAndEffort(ctx context.Context, s *cur
 			return err
 		}
 	}
+	s.mu.Lock()
+	s.modelGen++
+	s.mu.Unlock()
 	return nil
 }
 
@@ -2003,6 +2183,18 @@ func (b *cursorACPBridge) handleACPNotify(s *cursorACPSession, method string, ra
 		if title := strings.TrimSpace(u.Title); title != "" && title != s.title {
 			s.title = title
 			needRefresh = true
+		}
+	case "config_option_update":
+		if len(u.ConfigOptions) > 0 {
+			prevModel, prevEffort := s.model, s.effort
+			s.applySessionMetadataLocked(nil, nil, u.ConfigOptions)
+			if s.acpModel != "" {
+				s.syncModelFromConfigLocked()
+			}
+			if s.model != prevModel || s.effort != prevEffort {
+				s.rev++
+				needRefresh = true
+			}
 		}
 	}
 	if hadText && s.curText.Len() == 0 && !loading {

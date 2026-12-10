@@ -469,6 +469,17 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 						}
 					}
 				}
+				if h.agent() == cursorAgent && n.state != nil {
+					row, hasRow := h.row(p.SessionID)
+					if !hasRow || strings.TrimSpace(row.Model) == "" {
+						if st, ok := n.state.get(p.SessionID); ok && strings.TrimSpace(st.Model) != "" {
+							input["fallback_model"] = strings.TrimSpace(st.Model)
+							if eff := strings.TrimSpace(st.ModelEffort); eff != "" {
+								input["fallback_effort"] = eff
+							}
+						}
+					}
+				}
 				if p.A2AWakeOnSend {
 					input["a2a_wake_on_send"] = true
 				}
@@ -779,6 +790,8 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		}
 		var res struct {
 			PermissionMode string `json:"permission_mode"`
+			Model          string `json:"model"`
+			Effort         string `json:"effort"`
 		}
 		if err == nil && len(out) > 0 {
 			_ = json.Unmarshal(out, &res)
@@ -818,6 +831,24 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 					st.AppMode = effectiveMode
 					st.AutoDegraded = degraded
 					return true
+				})
+			}
+		}
+		if err == nil && h.agent() == cursorAgent && (p.Model != "" || p.Effort != "") && n.state != nil {
+			effModel := strings.TrimSpace(res.Model)
+			effEffort := strings.TrimSpace(res.Effort)
+			if effModel != "" || effEffort != "" {
+				n.state.update(p.SessionID, func(st *sessionState) bool {
+					changed := false
+					if effModel != "" && st.Model != effModel {
+						st.Model = effModel
+						changed = true
+					}
+					if st.ModelEffort != effEffort {
+						st.ModelEffort = effEffort
+						changed = true
+					}
+					return changed
 				})
 			}
 		}
