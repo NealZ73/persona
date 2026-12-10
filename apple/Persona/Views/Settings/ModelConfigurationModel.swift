@@ -166,8 +166,12 @@ nonisolated enum ModelSettingsOwner: Equatable, Sendable {
             modes = listed.map(SessionModes.listedOption)
         } else {
             let agent = provider?.agent ?? Self.providerAgent(provider)
-            if ["omp", "traex", "pi", "cursor"].contains(agent) { return [] }
-            modes = SessionModes.assistantModes
+            if ["omp", "traex", "pi"].contains(agent) { return [] }
+            if agent == "cursor" {
+                modes = SessionModes.assistantModes.filter { $0.id != "auto" }
+            } else {
+                modes = SessionModes.assistantModes
+            }
         }
         return isInboxAgent ? modes.filter { $0.id != "plan" } : modes
     }
@@ -176,6 +180,7 @@ nonisolated enum ModelSettingsOwner: Equatable, Sendable {
         switch provider?.id ?? "" {
         case "launcher.codex": "codex"
         case "launcher.agy": "agy"
+        case "launcher.cursor": "cursor"
         case "launcher.omp": "omp"
         case "launcher.traex": "traex"
         default: "claude"
