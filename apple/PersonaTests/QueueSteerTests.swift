@@ -123,8 +123,10 @@ struct QueueSteerTests {
         #expect(try !session(#","agent":"agy","pane_id":"w1:p1""#).canEditQueue, "agy takes Send Now but no edit")
         #expect(try !session(#","agent":"agy","source_kind":"runtime""#).canEditQueue)
         #expect(try !session(#","agent":"cursor","source_kind":"runtime""#).canEditQueue, "a runtime source needs its cap")
-        #expect(try session(#","assistant":true,"source_kind":"runtime""#).canEditQueue,
-                "the Persona chat stays editable as the web's persona branch")
+        #expect(try !session(#","assistant":true,"source_kind":"runtime""#).canEditQueue,
+                "a source-bearing row with no capabilities is not sendable, so it cannot edit")
+        #expect(try session(#","assistant":true,"source_kind":"runtime""# + Self.caps()).canEditQueue,
+                "a Persona chat with a send cap stays editable from a runtime source, as the web persona branch")
         #expect(try !session(#","agent":"agy","assistant":true"#).canEditQueue, "an agy Persona chat still fails the agent check")
     }
 
