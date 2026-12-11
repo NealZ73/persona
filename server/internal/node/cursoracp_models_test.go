@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -349,7 +348,7 @@ func TestCursorACPResumeReloadAndLegacyRecovery(t *testing.T) {
 	if _, err := nodeCall(t, n, "session.close", map[string]any{"session_id": sid}); err != nil {
 		t.Fatalf("session.close: %v", err)
 	}
-	time.Sleep(80 * time.Millisecond)
+	waitCursorACPSessionClosed(t, n, sid)
 
 	// 1. Send message after idle reclaim: respawn must pass --model gpt-5.5-extra-high and re-apply.
 	if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": sid, "text": "turn 2"}); err != nil {
@@ -372,7 +371,7 @@ func TestCursorACPResumeReloadAndLegacyRecovery(t *testing.T) {
 	if _, err := nodeCall(t, n, "session.close", map[string]any{"session_id": sid}); err != nil {
 		t.Fatalf("session.close 2: %v", err)
 	}
-	time.Sleep(80 * time.Millisecond)
+	waitCursorACPSessionClosed(t, n, sid)
 
 	// Seed the cursor model catalog cache so this offline fake-ACP test never depends on a live `cursor-agent models` call.
 	cacheKey := n.home + "\x00" + cursorAgent + "\x00" + cursorAgent + "\x00" + n.catalogFingerprint(cursorAgent)

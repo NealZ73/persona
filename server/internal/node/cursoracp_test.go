@@ -854,17 +854,9 @@ func setupCursorACPTestNodeWithEvents(t *testing.T, home string, onAsk func(prot
 	rh.setCursorACPBridge(true)
 
 	// Wait for cursor-acp bridge to complete runtime.hello.
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if n.runtimes.connected(cursorACPRuntimeID) {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	if !n.runtimes.connected(cursorACPRuntimeID) {
-		cancel()
-		t.Fatal("cursor-acp bridge did not connect")
-	}
+	pollCursorACPCondition(t, 5*time.Second, 15*time.Millisecond, func() bool {
+		return n.runtimes.connected(cursorACPRuntimeID)
+	})
 
 	cleanup := func() {
 		rh.stopBridges()
@@ -884,8 +876,8 @@ func setupCursorACPTestNodeWithEvents(t *testing.T, home string, onAsk func(prot
 
 func waitCursorACPTrace(t *testing.T, traceFile, event string, minCount int) []map[string]any {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
+	var matched []map[string]any
+	waitCursorACPCondition(t, 5*time.Second, func() bool {
 		entries := readCursorACPTrace(t, traceFile)
 		count := 0
 		for _, e := range entries {
@@ -894,12 +886,12 @@ func waitCursorACPTrace(t *testing.T, traceFile, event string, minCount int) []m
 			}
 		}
 		if count >= minCount {
-			return entries
+			matched = entries
+			return true
 		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for %d %q events in trace %v", minCount, event, readCursorACPTrace(t, traceFile))
-	return nil
+		return false
+	})
+	return matched
 }
 
 func TestCursorACPStartEnvPermissionsAlwaysAllowAndRefusal(t *testing.T) {
@@ -1255,7 +1247,7 @@ func TestCursorACPIdleReclaimRecoveryHistoryAndLockGuard(t *testing.T) {
 	waitCursorACPTrace(t, traceFile, "session/prompt", 1)
 
 	// Wait for idle reclamation to terminate the first subprocess.
-	time.Sleep(400 * time.Millisecond)
+	waitCursorACPIdleReclaimed(t, filepath.Join(cursorHome, "acp-sessions", uuid))
 
 	// Now send a follow-up message: bridge must spawn a fresh subprocess and call session/load!
 	if _, err := nodeCall(t, n, "session.send", map[string]any{
@@ -1292,7 +1284,7 @@ func TestCursorACPIdleReclaimRecoveryHistoryAndLockGuard(t *testing.T) {
 	}
 
 	// Verify external process open guard refuses opening a session held by another PID.
-	time.Sleep(350 * time.Millisecond) // allow idle reclaim again
+	waitCursorACPIdleReclaimed(t, filepath.Join(cursorHome, "acp-sessions", uuid))
 	restoreExt := setCursorACPExternalOpen(func(_ string, _ int) (int, bool) { return 42424, true })
 	t.Cleanup(restoreExt)
 
@@ -1502,21 +1494,20 @@ func TestCursorACPRealLive(t *testing.T) {
 	}
 
 	waitLiveTurnDone := func(wantSubstr string, timeout time.Duration) string {
-		deadline := time.Now().Add(timeout)
-		for time.Now().Before(deadline) {
+		var result string
+		pollCursorACPCondition(t, timeout, 500*time.Millisecond, func() bool {
 			raw, err := nodeCall(t, n, "session.items", map[string]any{"session_id": sid, "limit": 100})
 			if err == nil && strings.Contains(string(raw), wantSubstr) {
 				// Also wait until status is no longer working.
 				listRaw, _ := nodeCall(t, n, "sessions.list", map[string]any{})
 				if !strings.Contains(string(listRaw), `"status":"working"`) && !strings.Contains(string(listRaw), `"status":"blocked"`) {
-					return string(raw)
+					result = string(raw)
+					return true
 				}
 			}
-			time.Sleep(500 * time.Millisecond)
-		}
-		raw, _ := nodeCall(t, n, "session.items", map[string]any{"session_id": sid, "limit": 100})
-		t.Fatalf("timed out waiting for %q in live items: %s", wantSubstr, string(raw))
-		return ""
+			return false
+		})
+		return result
 	}
 
 	items1 := waitLiveTurnDone("ACP_LIVE_TOKEN_9481", 90*time.Second)
@@ -1572,7 +1563,7 @@ func TestCursorACPRealLive(t *testing.T) {
 	if _, err := liveCall("session.close", map[string]any{"session_id": sid}); err != nil {
 		t.Fatalf("live session.close: %v", err)
 	}
-	time.Sleep(500 * time.Millisecond)
+	waitCursorACPSessionClosed(t, n, sid)
 
 	if _, err := liveCall("session.send", map[string]any{
 		"session_id": sid,
@@ -1682,7 +1673,7 @@ func TestCursorACPStartAppliesParameterizedModelAndEffort(t *testing.T) {
 	if _, err := nodeCall(t, n, "session.close", map[string]any{"session_id": sid}); err != nil {
 		t.Fatalf("session.close: %v", err)
 	}
-	time.Sleep(100 * time.Millisecond)
+	waitCursorACPSessionClosed(t, n, sid)
 	if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": sid, "text": "after reload"}); err != nil {
 		t.Fatalf("session.send after close: %v", err)
 	}
@@ -1751,33 +1742,26 @@ func TestCursorACPStreamingDeltasItemsProtocolAndReplayNoDuplicates(t *testing.T
 	}
 
 	// Wait for the turn to complete (status no longer working).
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
+	pollCursorACPCondition(t, 5*time.Second, 25*time.Millisecond, func() bool {
 		listRaw, _ := nodeCall(t, n, "sessions.list", map[string]any{})
 		if strings.Contains(string(listRaw), sid) && !strings.Contains(string(listRaw), `"status":"working"`) {
 			itemsRaw, _ := nodeCall(t, n, "session.items", map[string]any{"session_id": sid, "limit": 50})
-			if strings.Contains(string(itemsRaw), "Effort: 0.50 (high)") {
-				break
-			}
+			return strings.Contains(string(itemsRaw), "Effort: 0.50 (high)")
 		}
-		time.Sleep(25 * time.Millisecond)
-	}
+		return false
+	})
 
 	// Send a second MULTI_CHUNK turn while already watched so we capture every delta from chunk 0 to clear "".
+	notifiesBeforeTurn2 := len(getNotifies())
 	if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": sid, "text": "MULTI_CHUNK second"}); err != nil {
 		t.Fatalf("session.send: %v", err)
 	}
 	waitCursorACPTrace(t, traceFile, "session/prompt", 2)
-	deadline = time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
+	pollCursorACPCondition(t, 5*time.Second, 25*time.Millisecond, func() bool {
 		listRaw, _ := nodeCall(t, n, "sessions.list", map[string]any{})
-		if !strings.Contains(string(listRaw), `"status":"working"`) {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	// Give async notification pipe a brief beat to drain.
-	time.Sleep(50 * time.Millisecond)
+		return !strings.Contains(string(listRaw), `"status":"working"`)
+	})
+	waitCursorACPDeltaCleared(t, getNotifies, notifiesBeforeTurn2, sid)
 
 	// 1. Check session.delta stream: must be cumulative and end with empty "" clear.
 	var deltas []string
@@ -1906,7 +1890,7 @@ func TestCursorACPStreamingDeltasItemsProtocolAndReplayNoDuplicates(t *testing.T
 	if _, err := nodeCall(t, n, "session.close", map[string]any{"session_id": sid}); err != nil {
 		t.Fatalf("session.close: %v", err)
 	}
-	time.Sleep(50 * time.Millisecond)
+	waitCursorACPSessionClosed(t, n, sid)
 	notifiesBeforeReload := len(getNotifies())
 
 	// Re-open by sending a 3rd turn -> triggers ensureLoaded (session/load replay) then 3rd prompt.
@@ -1914,15 +1898,11 @@ func TestCursorACPStreamingDeltasItemsProtocolAndReplayNoDuplicates(t *testing.T
 		t.Fatalf("session.send after reload: %v", err)
 	}
 	waitCursorACPTrace(t, traceFile, "session/prompt", 3)
-	deadline = time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
+	pollCursorACPCondition(t, 5*time.Second, 25*time.Millisecond, func() bool {
 		listRaw, _ := nodeCall(t, n, "sessions.list", map[string]any{})
-		if !strings.Contains(string(listRaw), `"status":"working"`) {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	time.Sleep(50 * time.Millisecond)
+		return !strings.Contains(string(listRaw), `"status":"working"`)
+	})
+	waitCursorACPDeltaCleared(t, getNotifies, notifiesBeforeReload, sid)
 
 	afterRaw, err := nodeCall(t, n, "session.items", map[string]any{"session_id": sid, "limit": 50})
 	if err != nil {
@@ -2030,33 +2010,36 @@ func TestCursorACPRealLiveModelEffortAndStreaming(t *testing.T) {
 	}
 
 	waitDone := func(minAssistant int) []proto.Item {
-		deadline := time.Now().Add(90 * time.Second)
-		for time.Now().Before(deadline) {
+		var result []proto.Item
+		pollCursorACPCondition(t, 90*time.Second, 300*time.Millisecond, func() bool {
 			listRaw, _ := nodeCall(t, n, "sessions.list", map[string]any{})
-			if !strings.Contains(string(listRaw), `"status":"working"`) && !strings.Contains(string(listRaw), `"status":"blocked"`) {
-				itemsRaw, err := nodeCall(t, n, "session.items", map[string]any{"session_id": sid, "limit": 50})
-				if err == nil {
-					var page struct {
-						Items []proto.Item `json:"items"`
-						ToSeq int          `json:"to_seq"`
-					}
-					if json.Unmarshal(itemsRaw, &page) == nil {
-						cnt := 0
-						for _, it := range page.Items {
-							if it.Role == "assistant" && it.Kind == "text" {
-								cnt++
-							}
-						}
-						if cnt >= minAssistant {
-							return page.Items
-						}
-					}
+			if strings.Contains(string(listRaw), `"status":"working"`) || strings.Contains(string(listRaw), `"status":"blocked"`) {
+				return false
+			}
+			itemsRaw, err := nodeCall(t, n, "session.items", map[string]any{"session_id": sid, "limit": 50})
+			if err != nil {
+				return false
+			}
+			var page struct {
+				Items []proto.Item `json:"items"`
+				ToSeq int          `json:"to_seq"`
+			}
+			if json.Unmarshal(itemsRaw, &page) != nil {
+				return false
+			}
+			cnt := 0
+			for _, it := range page.Items {
+				if it.Role == "assistant" && it.Kind == "text" {
+					cnt++
 				}
 			}
-			time.Sleep(300 * time.Millisecond)
-		}
-		t.Fatalf("timed out waiting for %d assistant replies", minAssistant)
-		return nil
+			if cnt >= minAssistant {
+				result = page.Items
+				return true
+			}
+			return false
+		})
+		return result
 	}
 
 	items1 := waitDone(1)
@@ -2077,7 +2060,7 @@ func TestCursorACPRealLiveModelEffortAndStreaming(t *testing.T) {
 		t.Fatalf("live turn 2 send: %v", err)
 	}
 	items2 := waitDone(2)
-	time.Sleep(100 * time.Millisecond)
+	waitCursorACPDeltaCleared(t, getNotifies, beforeTurn2, sid)
 
 	var deltas []string
 	for _, ev := range getNotifies()[beforeTurn2:] {
@@ -2108,7 +2091,7 @@ func TestCursorACPRealLiveModelEffortAndStreaming(t *testing.T) {
 	if _, err := liveCall("session.close", map[string]any{"session_id": sid}); err != nil {
 		t.Fatalf("live session.close: %v", err)
 	}
-	time.Sleep(200 * time.Millisecond)
+	waitCursorACPSessionClosed(t, n, sid)
 	if _, err := liveCall("session.send", map[string]any{
 		"session_id": sid,
 		"text":       "Do not use any tools. Reply with exactly: LIVE_RELOAD_OK",
@@ -2208,31 +2191,24 @@ func TestCursorACPRealLiveReadonlyPlanMode(t *testing.T) {
 		}
 	}
 
-	deadline := time.Now().Add(90 * time.Second)
-	var foundToken bool
-	for time.Now().Before(deadline) {
+	pollCursorACPCondition(t, 90*time.Second, 400*time.Millisecond, func() bool {
 		raw, err := liveCall("session.items", map[string]any{"session_id": sid, "limit": 50})
-		if err == nil {
-			var res struct {
-				Items []proto.Item `json:"items"`
-			}
-			if json.Unmarshal(raw, &res) == nil {
-				for _, it := range res.Items {
-					if it.Role == "assistant" && it.Kind == "text" && strings.Contains(it.Text, token) {
-						foundToken = true
-						break
-					}
-				}
+		if err != nil {
+			return false
+		}
+		var res struct {
+			Items []proto.Item `json:"items"`
+		}
+		if json.Unmarshal(raw, &res) != nil {
+			return false
+		}
+		for _, it := range res.Items {
+			if it.Role == "assistant" && it.Kind == "text" && strings.Contains(it.Text, token) {
+				return true
 			}
 		}
-		if foundToken {
-			break
-		}
-		time.Sleep(400 * time.Millisecond)
-	}
-	if !foundToken {
-		t.Fatalf("live readonly plan session did not return token %q within timeout", token)
-	}
+		return false
+	})
 	cardMu.Lock()
 	gotCards := cards
 	cardMu.Unlock()

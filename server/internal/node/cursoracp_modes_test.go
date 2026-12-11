@@ -57,32 +57,27 @@ func startFakeCursorSession(t *testing.T, n *Node, cwd, mode string) string {
 
 func waitCursorPermResponses(t *testing.T, n *Node, sid, traceFile string, wantCount int) []string {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
+	var got []string
+	pollCursorACPCondition(t, 10*time.Second, 25*time.Millisecond, func() bool {
 		outcomes := readCursorTracePermOutcomes(t, traceFile)
 		if len(outcomes) >= wantCount {
 			s := cursorACPListedSession(t, n, sid)
 			if s.Status != proto.StatusWorking && s.Status != proto.StatusBlocked {
-				return outcomes
+				got = outcomes
+				return true
 			}
 		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	t.Fatalf("session %s did not reach %d perm responses + idle (got %v)", sid, wantCount, readCursorTracePermOutcomes(t, traceFile))
-	return nil
+		return false
+	})
+	return got
 }
 
 func waitCursorSessionIdle(t *testing.T, n *Node, sid string) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
+	pollCursorACPCondition(t, 10*time.Second, 25*time.Millisecond, func() bool {
 		s := cursorACPListedSession(t, n, sid)
-		if s.Status != proto.StatusWorking && s.Status != proto.StatusBlocked {
-			return
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	t.Fatalf("session %s did not return to idle", sid)
+		return s.Status != proto.StatusWorking && s.Status != proto.StatusBlocked
+	})
 }
 
 func countCursorTraceEvents(t *testing.T, traceFile, eventName string) int {
@@ -415,9 +410,7 @@ func TestCursorACPPendingPermissionCardAutoApprovedOnModeSwitch(t *testing.T) {
 	}
 
 	// Verify the stale card was cancelled on the hub via interaction.cancel.
-	deadline := time.Now().Add(3 * time.Second)
-	cancelled := false
-	for time.Now().Before(deadline) {
+	waitCursorACPCondition(t, 3*time.Second, func() bool {
 		for _, ev := range getNotifies() {
 			if ev.Method != "interaction.cancel" {
 				continue
@@ -426,18 +419,11 @@ func TestCursorACPPendingPermissionCardAutoApprovedOnModeSwitch(t *testing.T) {
 				ID string `json:"id"`
 			}
 			if json.Unmarshal(ev.Params, &p) == nil && p.ID == pendingCardID {
-				cancelled = true
-				break
+				return true
 			}
 		}
-		if cancelled {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if !cancelled {
-		t.Fatalf("expected interaction.cancel for pending card %s after switching to bypassPermissions", pendingCardID)
-	}
+		return false
+	})
 
 	if row := cursorACPListedSession(t, n, sid); row.PermissionMode != proto.ModeBypass {
 		t.Fatalf("sessions.list permission_mode = %q, want %q", row.PermissionMode, proto.ModeBypass)

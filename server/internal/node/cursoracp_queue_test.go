@@ -67,16 +67,77 @@ func fetchCursorACPSessionItems(t *testing.T, n *Node, sid string) []proto.Item 
 	return res.Items
 }
 
+func pollCursorACPCondition(t *testing.T, timeout, interval time.Duration, cond func() bool) {
+	t.Helper()
+	if cond() {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if cond() {
+				return
+			}
+		case <-timer.C:
+			if cond() {
+				return
+			}
+			t.Fatalf("condition not met within %s", timeout)
+		}
+	}
+}
+
 func waitCursorACPCondition(t *testing.T, timeout time.Duration, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
+	pollCursorACPCondition(t, timeout, 20*time.Millisecond, cond)
+}
+
+func waitCursorACPSessionClosed(t *testing.T, n *Node, sid string) {
+	t.Helper()
+	uuid, ok := cursorACPUUIDFromID(sid)
+	if !ok {
+		t.Fatalf("invalid cursor acp session id: %q", sid)
 	}
-	t.Fatalf("condition not met within %s", timeout)
+	waitCursorACPIdleReclaimed(t, filepath.Join(cursorACPSessionsRoot(n.home), uuid))
+}
+
+func waitCursorACPIdleReclaimed(t *testing.T, sessionDir string) {
+	t.Helper()
+	waitCursorACPCondition(t, 5*time.Second, func() bool {
+		lock, err := acquireCursorACPSessionLock(sessionDir)
+		if err != nil {
+			return false
+		}
+		lock.Release()
+		return true
+	})
+}
+
+func waitCursorACPDeltaCleared(t *testing.T, getNotifies func() []cursorACPTestNotify, sinceIdx int, sid string) {
+	t.Helper()
+	waitCursorACPCondition(t, 5*time.Second, func() bool {
+		evs := getNotifies()
+		if sinceIdx > len(evs) {
+			return false
+		}
+		for _, ev := range evs[sinceIdx:] {
+			if ev.Method != "session.delta" {
+				continue
+			}
+			var d struct {
+				SessionID string `json:"session_id"`
+				Text      string `json:"text"`
+			}
+			if json.Unmarshal(ev.Params, &d) == nil && d.SessionID == sid && d.Text == "" {
+				return true
+			}
+		}
+		return false
+	})
 }
 
 func TestCursorACPInterruptPreservesQueueAndDrainsInOrder(t *testing.T) {

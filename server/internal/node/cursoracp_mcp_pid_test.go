@@ -127,22 +127,13 @@ func TestCursorACPInjectsPersonaMCPServersAndPublishesSessionPIDs(t *testing.T) 
 	}
 
 	// 2. Wait for runtime.session_pids to register workerPID1 -> sid.
-	deadline := time.Now().Add(3 * time.Second)
-	var attributed string
-	for time.Now().Before(deadline) {
+	pollCursorACPCondition(t, 3*time.Second, 25*time.Millisecond, func() bool {
 		got, inRT := n.runtimeAgentCaller([]int{999991, workerPID1, os.Getpid()}, sockRequest{
 			Kind: "cli.call",
 			Name: "report_to_supervisor",
 		}, "")
-		if inRT && got == sid {
-			attributed = got
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if attributed != sid {
-		t.Fatalf("runtimeAgentCaller(child of workerPID1=%d) = %q, want %q", workerPID1, attributed, sid)
-	}
+		return inRT && got == sid
+	})
 
 	// Spoofing another session ID from a descendant of workerPID1 must be refused.
 	if spoofed, inRT := n.runtimeAgentCaller([]int{999991, workerPID1, os.Getpid()}, sockRequest{
@@ -165,17 +156,13 @@ func TestCursorACPInjectsPersonaMCPServersAndPublishesSessionPIDs(t *testing.T) 
 	if _, err := nodeCall(t, n, "session.close", map[string]any{"session_id": sid}); err != nil {
 		t.Fatalf("session.close: %v", err)
 	}
-	deadline = time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	pollCursorACPCondition(t, 3*time.Second, 25*time.Millisecond, func() bool {
 		_, inRT := n.runtimeAgentCaller([]int{999991, workerPID1, os.Getpid()}, sockRequest{
 			Kind: "cli.call",
 			Name: "report_to_supervisor",
 		}, "")
-		if !inRT {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
+		return !inRT
+	})
 	if got, inRT := n.runtimeAgentCaller([]int{999991, workerPID1, os.Getpid()}, sockRequest{
 		Kind: "cli.call",
 		Name: "report_to_supervisor",
@@ -201,22 +188,13 @@ func TestCursorACPInjectsPersonaMCPServersAndPublishesSessionPIDs(t *testing.T) 
 		t.Fatalf("unexpected workerPID2=%d (workerPID1=%d)", workerPID2, workerPID1)
 	}
 
-	deadline = time.Now().Add(3 * time.Second)
-	attributed = ""
-	for time.Now().Before(deadline) {
+	pollCursorACPCondition(t, 3*time.Second, 25*time.Millisecond, func() bool {
 		got, inRT := n.runtimeAgentCaller([]int{999993, workerPID2, os.Getpid()}, sockRequest{
 			Kind: "mcp.call",
 			Name: "todo_decisions",
 		}, "")
-		if inRT && got == sid {
-			attributed = got
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if attributed != sid {
-		t.Fatalf("runtimeAgentCaller(child of workerPID2=%d) = %q, want %q", workerPID2, attributed, sid)
-	}
+		return inRT && got == sid
+	})
 }
 
 // TestCursorACPRealLiveMCPAndToolAttribution exercises a real cursor-agent acp subprocess
@@ -398,16 +376,9 @@ func TestCursorACPRealLiveMCPAndToolAttribution(t *testing.T) {
 		rh.waitDone()
 	})
 
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if n.runtimes.connected(cursorACPRuntimeID) {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	if !n.runtimes.connected(cursorACPRuntimeID) {
-		t.Fatal("cursor-acp bridge did not connect")
-	}
+	pollCursorACPCondition(t, 5*time.Second, 15*time.Millisecond, func() bool {
+		return n.runtimes.connected(cursorACPRuntimeID)
+	})
 
 	liveCall := func(method string, params any) (json.RawMessage, error) {
 		raw, err := json.Marshal(params)
@@ -456,10 +427,10 @@ func TestCursorACPRealLiveMCPAndToolAttribution(t *testing.T) {
 	t.Logf("started real cursor-agent acp session: %s", sid)
 
 	// Wait until our fake hub receives report_to_supervisor with session_id == sid.
-	deadline = time.Now().Add(90 * time.Second)
 	var matchedCall *recordedCall
-	for time.Now().Before(deadline) {
+	pollCursorACPCondition(t, 90*time.Second, 500*time.Millisecond, func() bool {
 		callsMu.Lock()
+		defer callsMu.Unlock()
 		for i := range mcpCalls {
 			if mcpCalls[i].Name == "report_to_supervisor" {
 				c := mcpCalls[i]
@@ -467,13 +438,8 @@ func TestCursorACPRealLiveMCPAndToolAttribution(t *testing.T) {
 				break
 			}
 		}
-		toolsSeen := mcpToolsCount
-		callsMu.Unlock()
-		if matchedCall != nil && toolsSeen > 0 {
-			break
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
+		return matchedCall != nil && mcpToolsCount > 0
+	})
 
 	callsMu.Lock()
 	toolsSeen := mcpToolsCount

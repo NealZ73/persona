@@ -258,7 +258,7 @@ func TestCursorACPPermissionModePersistenceResumeAndLoad(t *testing.T) {
 	}
 
 	// 2. Wait for idle reclaim, then send another RUN_PERM: session/load MUST preserve bypassPermissions (still 0 cards!).
-	time.Sleep(450 * time.Millisecond)
+	waitCursorACPIdleReclaimed(t, filepath.Join(cursorHome, "acp-sessions", uuid))
 	if _, err := nodeCall(t, n, "session.send", map[string]any{
 		"session_id": wantSID,
 		"text":       "RUN_PERM after-load",
@@ -279,20 +279,10 @@ func TestCursorACPPermissionModePersistenceResumeAndLoad(t *testing.T) {
 		return proto.Resolution{Allow: &yes}
 	})
 	// Before resume, sessions.list must already report persisted bypassPermissions (not reset to default!).
-	deadline := time.Now().Add(3 * time.Second)
-	foundPersisted := false
-	for time.Now().Before(deadline) {
+	pollCursorACPCondition(t, 3*time.Second, 50*time.Millisecond, func() bool {
 		raw, err := nodeCall(t, n2, "sessions.list", map[string]any{})
-		if err == nil && strings.Contains(string(raw), wantSID) && strings.Contains(string(raw), `"permission_mode":"bypassPermissions"`) {
-			foundPersisted = true
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if !foundPersisted {
-		raw, _ := nodeCall(t, n2, "sessions.list", map[string]any{})
-		t.Fatalf("restarted node did not restore persisted bypassPermissions: %s", string(raw))
-	}
+		return err == nil && strings.Contains(string(raw), wantSID) && strings.Contains(string(raw), `"permission_mode":"bypassPermissions"`)
+	})
 
 	// Resume with explicit acceptEdits -> s.mode updates to acceptEdits and persists; mutating Bash now prompts (1 card).
 	resumeRaw, err := nodeCall(t, n2, "session.start", map[string]any{
@@ -418,33 +408,30 @@ func TestCursorACPRealLivePermissionsReadOnlyAndAlwaysAllow(t *testing.T) {
 	}
 
 	waitDoneFor := func(targetSID, marker string) {
-		deadline := time.Now().Add(90 * time.Second)
-		for time.Now().Before(deadline) {
+		pollCursorACPCondition(t, 90*time.Second, 400*time.Millisecond, func() bool {
 			raw, err := nodeCall(t, n, "session.items", map[string]any{"session_id": targetSID, "limit": 100})
-			if err == nil {
-				var page struct {
-					Items []proto.Item `json:"items"`
-				}
-				if json.Unmarshal(raw, &page) == nil {
-					found := false
-					for _, it := range page.Items {
-						if it.Role != "user" && strings.Contains(it.Text, marker) {
-							found = true
-							break
-						}
-					}
-					if found {
-						listRaw, _ := nodeCall(t, n, "sessions.list", map[string]any{})
-						if !strings.Contains(string(listRaw), `"status":"working"`) && !strings.Contains(string(listRaw), `"status":"blocked"`) {
-							return
-						}
-					}
+			if err != nil {
+				return false
+			}
+			var page struct {
+				Items []proto.Item `json:"items"`
+			}
+			if json.Unmarshal(raw, &page) != nil {
+				return false
+			}
+			found := false
+			for _, it := range page.Items {
+				if it.Role != "user" && strings.Contains(it.Text, marker) {
+					found = true
+					break
 				}
 			}
-			time.Sleep(400 * time.Millisecond)
-		}
-		raw, _ := nodeCall(t, n, "session.items", map[string]any{"session_id": targetSID, "limit": 100})
-		t.Fatalf("timed out waiting for assistant %q in %s: %s", marker, targetSID, string(raw))
+			if !found {
+				return false
+			}
+			listRaw, _ := nodeCall(t, n, "sessions.list", map[string]any{})
+			return !strings.Contains(string(listRaw), `"status":"working"`) && !strings.Contains(string(listRaw), `"status":"blocked"`)
+		})
 	}
 	waitDone := func(marker string) { waitDoneFor(sid, marker) }
 
@@ -799,16 +786,12 @@ func TestCursorACPStreamingToolCallUpdatesTranscriptAndPermissionCard(t *testing
 
 	// Verify pushed session.items never pushed an empty Bash {} and did push an in-place update
 	// with matching ID/Seq and from_seq == to_seq == item.Seq.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	pollCursorACPCondition(t, 2*time.Second, 10*time.Millisecond, func() bool {
 		mu.Lock()
 		n := len(batches)
 		mu.Unlock()
-		if n >= 3 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return n >= 3
+	})
 	mu.Lock()
 	gotBatches := slices.Clone(batches)
 	mu.Unlock()
@@ -1034,17 +1017,13 @@ func TestCursorACPDefaultPermissionModeAndResumePreservation(t *testing.T) {
 	}
 
 	// 1. Existing sessions discovered via refresh keep their saved/legacy modes (NOT escalated to bypass).
-	deadline := time.Now().Add(5 * time.Second)
 	var rows map[string]proto.Session
-	for time.Now().Before(deadline) {
+	pollCursorACPCondition(t, 5*time.Second, 25*time.Millisecond, func() bool {
 		rows = listByID()
-		if _, ok := rows["cursor-cli-"+savedUUID]; ok {
-			if _, ok2 := rows["cursor-cli-"+legacyUUID]; ok2 {
-				break
-			}
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
+		_, ok1 := rows["cursor-cli-"+savedUUID]
+		_, ok2 := rows["cursor-cli-"+legacyUUID]
+		return ok1 && ok2
+	})
 	if got := rows["cursor-cli-"+savedUUID].PermissionMode; got != proto.ModeDefault {
 		t.Fatalf("saved existing session mode = %q, want %q", got, proto.ModeDefault)
 	}
