@@ -646,7 +646,7 @@ func (n *Node) cursorHistory(q sessionhistory.Query, ownedOnly bool, runtimeIDs 
 		r.Session = cursorRow(ch)
 		r.Source = historySourceCursor
 		r.ActiveAt = ch.Modified
-		out = append(out, historyItem(r))
+		out = append(out, n.historyItem(r))
 	}
 	return sessionhistory.Sorted(out)
 }
